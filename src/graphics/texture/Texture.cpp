@@ -54,6 +54,10 @@ bool Texture::restore() {
 	
 	bool restored = false;
 	
+	if(!getFileName().empty() && restoreBySource()) {
+		return true;
+	}
+	
 	if(!getFileName().empty()) {
 		
 		m_image.load(getFileName());

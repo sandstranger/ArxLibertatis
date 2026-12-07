@@ -72,21 +72,33 @@ void pakDecrypt(char * fat, size_t fat_size, PakReader::ReleaseType keyId) {
 	
 }
 
+//! A .pak archive's path, size and time (PakFile::sourceStamp)
+std::shared_ptr<const std::string> archiveStamp(const fs::path & pakfile) {
+	return std::make_shared<const std::string>(pakfile.string() + '|' + std::to_string(fs::file_size(pakfile)) + '|'
+	                                           + std::to_string(static_cast<long long>(fs::last_write_time(pakfile))));
+}
+
 /*! Uncompressed file in a .pak file archive. */
 class UncompressedFile : public PakFile {
 	
 	std::istream & m_archive;
 	size_t m_offset;
 	size_t m_size;
-	
+	std::shared_ptr<const std::string> m_stamp;
+
 public:
 	
-	explicit UncompressedFile(std::istream * archive, size_t offset, size_t size)
-		: m_archive(*archive), m_offset(offset), m_size(size) { }
+	explicit UncompressedFile(std::istream * archive, size_t offset, size_t size,
+	                          std::shared_ptr<const std::string> stamp)
+		: m_archive(*archive), m_offset(offset), m_size(size), m_stamp(std::move(stamp)) { }
 	
 	std::string read() const override;
 	
 	std::unique_ptr<PakFileHandle> open() const override;
+	
+	std::string sourceStamp() const override {
+		return *m_stamp + '@' + std::to_string(m_offset) + ':' + std::to_string(m_size);
+	}
 	
 	friend class UncompressedFileHandle;
 	
@@ -180,15 +192,23 @@ class CompressedFile : public PakFile {
 	size_t m_offset;
 	size_t m_storedSize;
 	size_t m_uncompressedSize;
-	
+	std::shared_ptr<const std::string> m_stamp;
+
 public:
 	
-	explicit CompressedFile(fs::ifstream * archive, size_t offset, size_t size, size_t storedSize)
-		:  m_archive(*archive), m_offset(offset), m_storedSize(storedSize), m_uncompressedSize(size) { }
+	explicit CompressedFile(fs::ifstream * archive, size_t offset, size_t size, size_t storedSize,
+	                        std::shared_ptr<const std::string> stamp)
+		:  m_archive(*archive), m_offset(offset), m_storedSize(storedSize), m_uncompressedSize(size)
+		, m_stamp(std::move(stamp)) { }
 	
 	std::string read() const override;
 	
 	std::unique_ptr<PakFileHandle> open() const override;
+	
+	std::string sourceStamp() const override {
+		return *m_stamp + '@' + std::to_string(m_offset) + ':' + std::to_string(m_storedSize) + ':'
+		       + std::to_string(m_uncompressedSize);
+	}
 	
 	friend class CompressedFileHandle;
 	
@@ -383,6 +403,11 @@ public:
 	
 	std::unique_ptr<PakFileHandle> open() const override;
 	
+	std::string sourceStamp() const override {
+		return m_path.string() + '|' + std::to_string(fs::file_size(m_path)) + '|'
+		       + std::to_string(static_cast<long long>(fs::last_write_time(m_path)));
+	}
+	
 };
 
 class PlainFileHandle : public PakFileHandle {
@@ -504,6 +529,8 @@ bool PakReader::addArchive(const fs::path & pakfile, const PakFilter * filter) {
 	
 	paks.push_back(ifs);
 	
+	const std::shared_ptr<const std::string> stamp = archiveStamp(pakfile);
+	
 	while(fat_size) {
 		
 		char * dirname = util::safeGetString(pos, fat_size);
@@ -561,9 +588,9 @@ bool PakReader::addArchive(const fs::path & pakfile, const PakFilter * filter) {
 			const u32 PAK_FILE_COMPRESSED = 1;
 			std::unique_ptr<PakFile> file;
 			if((flags & PAK_FILE_COMPRESSED) && size != 0) {
-				file = std::make_unique<CompressedFile>(ifs, offset, uncompressedSize, size);
+				file = std::make_unique<CompressedFile>(ifs, offset, uncompressedSize, size, stamp);
 			} else {
-				file = std::make_unique<UncompressedFile>(ifs, offset, size);
+				file = std::make_unique<UncompressedFile>(ifs, offset, size, stamp);
 			}
 			
 			dir->addFile(util::toLowercase(filename), std::move(file));
@@ -596,6 +623,16 @@ std::string PakReader::read(const res::path & name) {
 	}
 	
 	return f->read();
+}
+
+std::string PakReader::sourceStamp(const res::path & name) {
+	
+	PakFile * f = getFile(name);
+	if(!f) {
+		return std::string();
+	}
+	
+	return f->sourceStamp();
 }
 
 std::unique_ptr<PakFileHandle> PakReader::open(const res::path & name) {

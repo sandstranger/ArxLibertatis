@@ -23,10 +23,13 @@
 #include "graphics/opengl/GLTextureStage.h"
 #include "graphics/opengl/OpenGLRenderer.h"
 #include "graphics/opengl/OpenGLUtil.h"
+#include "core/Config.h"
 #include "io/fs/FilePath.h"
 #include "io/log/Logger.h"
+#include "io/resource/PakReader.h"
 
 #include <atomic>
+#include <chrono>
 #include <vector>
 #include <string>
 #include <mutex>
@@ -67,6 +70,10 @@ static std::atomic<bool> s_enableETC2TextureSupport(true);
 static std::mutex s_textureCacheDirMutex;
 static std::string s_textureCacheDir;
 static std::atomic<bool> s_textureCacheStartRequested(false);
+// ETC2 file textures since the last report (trimTextureUploadMemoryIfIdle), render thread only: taken by source,
+// decoded (and recorded by source)
+static unsigned s_sourceTaken = 0, s_etc2Decoded = 0, s_sourceRecorded = 0;
+static uint64_t s_sourceTakenNs = 0;
 
 extern "C" {
 
@@ -163,6 +170,13 @@ void trimTextureUploadMemoryIfIdle() {
 
     if (++s_framesSinceTextureUpload <= IDLE_FRAMES) {
         return;
+    }
+
+    if (s_sourceTaken + s_etc2Decoded > 0) {
+        SDL_Log("ETC2 textures: %u taken by source in %.0f ms, %u decoded (%u recorded by source)",
+                s_sourceTaken, s_sourceTakenNs / 1e6, s_etc2Decoded, s_sourceRecorded);
+        s_sourceTaken = s_etc2Decoded = s_sourceRecorded = 0;
+        s_sourceTakenNs = 0;
     }
 
     std::unique_lock<std::mutex> lock(s_textureBuffersMutex, std::try_to_lock);
@@ -563,6 +577,17 @@ static void SetTextureSwizzle(GLint r, GLint g, GLint b, GLint a) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, a);
 }
 
+// What UploadAsEtc2 uploaded: the chain's key in the caches, its size, format and levels
+struct Etc2UploadInfo {
+    uint64_t chainHash = 0;
+    size_t chainSize = 0;
+    GLenum etc2Format = GL_NONE;
+    int numLevels = 0;
+};
+
+static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vector<Etc2MipLevel> &levels,
+                            int numLevels, GLenum etc2Format, const uint8_t *etc2Blob);
+
 /*
  * ETC2 upload.
  *
@@ -580,7 +605,8 @@ static bool UploadAsEtc2(
         int height,
         const unsigned char *srcData,
         Image::Format format,
-        bool wantMipmaps) {
+        bool wantMipmaps,
+        Etc2UploadInfo *info = nullptr) {
 
     if (renderer == nullptr ||
         tex == GL_NONE ||
@@ -698,7 +724,19 @@ static bool UploadAsEtc2(
         );
     }
 
-    const uint8_t *etc2Blob = s_etc2Buffer.data();
+    if (info != nullptr) {
+        info->chainHash = hash;
+        info->chainSize = totalCompressedSize;
+        info->etc2Format = etc2Format;
+        info->numLevels = numLevels;
+    }
+
+    return UploadEtc2Chain(renderer, tex, levels, numLevels, etc2Format, s_etc2Buffer.data());
+}
+
+// The compressed chain (levels [0, numLevels)) into tex, its sampling set up. s_textureBuffersMutex held.
+static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vector<Etc2MipLevel> &levels,
+                            int numLevels, GLenum etc2Format, const uint8_t *etc2Blob) {
 
     glBindTexture(
             GL_TEXTURE_2D,
@@ -810,6 +848,183 @@ static bool UploadAsEtc2(
     return true;
 }
 
+/*
+ * ETC2 by source.
+ *
+ * What restore() and upload() make of a texture file - its ETC2 chain, the texture's format, flags and sizes -
+ * is the same for the same file bytes (a pak entry: the pak's path, size and time, the entry's place; a file on
+ * the disk: its path, size and time), the same flags and color key setting and the same renderer. A record
+ * under a key of those names the chain in the texture cache: the next load takes it without reading the file,
+ * decoding the image or hashing its pixels.
+ */
+
+// Bump when what a load makes of a file changes in a way the key does not tell (decoding, processing, the
+// ETC2 encoder, this record)
+static const uint32_t ETC2_SOURCE_VERSION = 1;
+
+struct Etc2SourceRecord {
+    uint64_t chainHash;     // the chain in the caches (the RAM cache, TryGetCachedETC2)
+    uint32_t chainSize;
+    int32_t imageW;         // restore()'s image: m_size, m_format
+    int32_t imageH;
+    int32_t imageFormat;
+    int32_t uploadFormat;   // m_format and m_flags after upload()'s conversions
+    uint32_t flags;
+    int32_t storedW;        // the upload: the stored size, the ETC2 format, the levels
+    int32_t storedH;
+    int32_t etc2Format;
+    int32_t levels;
+};
+
+static uint64_t Etc2SourceKey(OpenGLRenderer *renderer, const res::path &file, Texture::TextureFlags flags) {
+
+    if (g_resources == nullptr) {
+        return 0;
+    }
+
+    const std::string stamp = g_resources->sourceStamp(file);
+
+    if (stamp.empty()) {
+        return 0;
+    }
+
+    const uint32_t params[] = {
+            ETC2_SOURCE_VERSION,
+            static_cast<uint32_t>(flags),
+            (flags & Texture::ApplyColorKey) ? (config.video.colorkeyAntialiasing ? 1u : 2u) : 0u,
+            renderer->hasIntensityTextures() ? 1u : 0u,
+            renderer->hasBGRTextureTransfer() ? 1u : 0u,
+            renderer->hasTextureNPOT() ? 1u : 0u,
+    };
+
+    std::string key = stamp;
+    key += '\0';
+    key += file.string();
+    key.append(reinterpret_cast<const char *>(params), sizeof(params));
+
+    const uint64_t hash = FNV1a_Hash(key.data(), key.size());
+    return hash != 0 ? hash : 1;
+}
+
+static bool Etc2SourceRecordValid(const Etc2SourceRecord &rec) {
+
+    if (rec.imageW <= 0 || rec.imageH <= 0 || rec.storedW < rec.imageW || rec.storedH < rec.imageH ||
+        rec.storedW > 16384 || rec.storedH > 16384 || rec.levels < 1 || rec.levels > 16 ||
+        (rec.etc2Format != GL_COMPRESSED_RGB8_ETC2 && rec.etc2Format != GL_COMPRESSED_RGBA8_ETC2_EAC) ||
+        rec.imageFormat < 0 || rec.imageFormat >= Image::Format_Num || rec.uploadFormat < 0 ||
+        rec.uploadFormat >= Image::Format_Num ||
+        BytesPerPixel(static_cast<Image::Format>(rec.imageFormat)) == 0 ||
+        BytesPerPixel(static_cast<Image::Format>(rec.uploadFormat)) == 0) {
+        return false;
+    }
+
+    std::vector<Etc2MipLevel> levels;
+    ComputeMipChain(rec.storedW, rec.storedH, rec.etc2Format == GL_COMPRESSED_RGB8_ETC2 ? 8 : 16, levels);
+
+    if (rec.levels > static_cast<int>(levels.size())) {
+        return false;
+    }
+
+    size_t size = 0;
+    for (int i = 0; i < rec.levels; ++i) {
+        size += levels[i].compressedSize;
+    }
+
+    return size == rec.chainSize;
+}
+
+bool GLTexture::restoreBySource() {
+
+    m_sourceKey = 0;
+
+    if (g_useGLES2_0 || !s_enableETC2TextureSupport || getFileName().empty()) {
+        return false;
+    }
+
+    startRequestedTextureCache();
+
+    const uint64_t startNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+
+    const uint64_t key = Etc2SourceKey(renderer, getFileName(), m_flags);
+
+    if (key == 0) {
+        return false;
+    }
+
+    m_sourceKey = key;    // (not found: upload() records the chain under it)
+
+    Etc2SourceRecord rec;
+
+    if (!TextureCache::Instance().TryGetSourceRecord(key, &rec, sizeof(rec)) || !Etc2SourceRecordValid(rec)) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(s_textureBuffersMutex);
+
+    TextureBuffersUser bufferUser;
+
+    s_framesSinceTextureUpload = 0;
+
+    EnsureBuffer(s_etc2Buffer, rec.chainSize);
+
+    size_t cachedSize = 0;
+
+    bool found = TextureCache::Instance().TryGetFromRamCache(rec.chainHash, s_etc2Buffer, &cachedSize) &&
+                 cachedSize == rec.chainSize;
+
+    if (!found) {
+        found = TextureCache::Instance().TryGetCachedETC2(rec.chainHash, rec.storedW, rec.storedH, rec.etc2Format,
+                                                         rec.levels, s_etc2Buffer, &cachedSize) &&
+                cachedSize == rec.chainSize;
+        if (found) {
+            TextureCache::Instance().SaveToRamCache(rec.chainHash, s_etc2Buffer.data(), cachedSize,
+                                                    rec.storedW, rec.storedH, rec.etc2Format);
+        }
+    }
+
+    if (!found) {
+        return false;    // (its chain is gone: made again, recorded again)
+    }
+
+    // As restore() and upload() leave the texture
+    const TextureFlags flags = m_flags;
+    m_format = static_cast<Image::Format>(rec.imageFormat);
+    m_size = Vec2i(rec.imageW, rec.imageH);
+
+    destroy();
+
+    if (!create() || getStoredSize() != Vec2i(rec.storedW, rec.storedH)) {
+        m_flags = flags;
+        return false;
+    }
+
+    m_format = static_cast<Image::Format>(rec.uploadFormat);
+    m_flags = TextureFlags::load(rec.flags);
+
+    glBindTexture(GL_TEXTURE_2D, tex);
+    renderer->GetTextureStage(0)->current = this;
+
+    std::vector<Etc2MipLevel> levels;
+    ComputeMipChain(rec.storedW, rec.storedH, rec.etc2Format == GL_COMPRESSED_RGB8_ETC2 ? 8 : 16, levels);
+
+    if (!UploadEtc2Chain(renderer, tex, levels, rec.levels, static_cast<GLenum>(rec.etc2Format),
+                         s_etc2Buffer.data())) {
+        m_flags = flags;
+        return false;
+    }
+
+    const bool wantsMip = hasMipmaps();
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, wantsMip ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    m_sourceKey = 0;
+    s_sourceTaken++;
+    s_sourceTakenNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()) - startNs;
+    return true;
+}
+
 GLTexture::GLTexture(
         OpenGLRenderer *_renderer)
 
@@ -878,6 +1093,12 @@ void GLTexture::upload() {
     arx_assert(
             tex != GL_NONE
     );
+
+    // (restore()'s image, before the conversions below: a source record keeps it)
+    const Image::Format imageFormat = m_format;
+    const Vec2i imageSize = m_size;
+    const uint64_t sourceKey = m_sourceKey;
+    m_sourceKey = 0;
 
     glBindTexture(
             GL_TEXTURE_2D,
@@ -1037,6 +1258,8 @@ void GLTexture::upload() {
         const bool wantsMip =
                 hasMipmaps();
 
+        Etc2UploadInfo uploadInfo;
+
         if (UploadAsEtc2(
                 renderer,
                 tex,
@@ -1044,7 +1267,29 @@ void GLTexture::upload() {
                 storedH,
                 srcData,
                 m_format,
-                wantsMip)) {
+                wantsMip,
+                &uploadInfo)) {
+
+            s_etc2Decoded++;
+
+            if (sourceKey != 0 && uploadInfo.chainHash != 0) {
+                // the next load of the file takes this chain by source (restoreBySource)
+                Etc2SourceRecord rec;
+                memset(&rec, 0, sizeof(rec));
+                rec.chainHash = uploadInfo.chainHash;
+                rec.chainSize = static_cast<uint32_t>(uploadInfo.chainSize);
+                rec.imageW = imageSize.x;
+                rec.imageH = imageSize.y;
+                rec.imageFormat = static_cast<int32_t>(imageFormat);
+                rec.uploadFormat = static_cast<int32_t>(m_format);
+                rec.flags = static_cast<uint32_t>(m_flags);
+                rec.storedW = storedW;
+                rec.storedH = storedH;
+                rec.etc2Format = static_cast<int32_t>(uploadInfo.etc2Format);
+                rec.levels = uploadInfo.numLevels;
+                TextureCache::Instance().SaveSourceRecordAsync(sourceKey, &rec, sizeof(rec));
+                s_sourceRecorded++;
+            }
 
             glTexParameteri(
                     GL_TEXTURE_2D,

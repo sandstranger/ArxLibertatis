@@ -42,6 +42,7 @@ public:
 	bool create() override;
 	void upload() override;
 	void destroy() override;
+	bool restoreBySource() override;
 	
 	void apply(GLTextureStage * stage);
 	
@@ -58,6 +59,9 @@ private:
 	TextureStage::FilterMode magFilter;
 	
 	bool isNPOT;
+	
+	// restoreBySource's key when it found no record: upload() records the ETC2 chain under it
+	uint64_t m_sourceKey = 0;
 	
 	friend class GLTextureStage;
 };

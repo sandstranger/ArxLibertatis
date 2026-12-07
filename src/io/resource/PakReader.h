@@ -107,6 +107,9 @@ public:
 	
 	[[nodiscard]] std::unique_ptr<PakFileHandle> open(const res::path & name);
 	
+	//! PakFile::sourceStamp of the file name is read from (empty: none)
+	[[nodiscard]] std::string sourceStamp(const res::path & name);
+	
 	ReleaseFlags getReleaseType() { return release; }
 	
 	const util::md5::checksum & getChecksum() { return m_checksum; }
