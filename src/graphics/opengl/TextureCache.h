@@ -24,12 +24,19 @@ inline uint64_t FNV1a_Hash(const void* data, size_t size) {
     return hash;
 }
 
+// Bump when the ETC2 the encoder makes of the same pixels changes: every chain is found by a hash this is part of,
+// the old ones are evicted unused. 2: etcpak's indices chosen again against the decoder's clamped values, pure black
+// and white exact (the app's etcpak: app/src/main/jni/etcpaksources/Etc2ExactIndices.cpp); 1 (not hashed): etcpak
+// as it is.
+static const uint32_t ETC2_ENCODER_REVISION = 2;
+
 inline uint64_t ComputeTextureHash(const void* dxtData, size_t dxtSize,
                                    int width, int height, int format) {
     uint64_t h = FNV1a_Hash(dxtData, dxtSize);
     h ^= FNV1a_Hash(&width, sizeof(width));
     h ^= FNV1a_Hash(&height, sizeof(height));
     h ^= FNV1a_Hash(&format, sizeof(format));
+    h ^= FNV1a_Hash(&ETC2_ENCODER_REVISION, sizeof(ETC2_ENCODER_REVISION)) * 31;
     return h;
 }
 

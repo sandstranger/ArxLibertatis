@@ -859,8 +859,9 @@ static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vec
  */
 
 // Bump when what a load makes of a file changes in a way the key does not tell (decoding, processing, the
-// ETC2 encoder, this record)
-static const uint32_t ETC2_SOURCE_VERSION = 1;
+// ETC2 encoder, this record). 2: the chains keyed on the encoder's revision too (ETC2_ENCODER_REVISION,
+// TextureCache.h): the records of version 1 name the chains etcpak made as it is.
+static const uint32_t ETC2_SOURCE_VERSION = 2;
 
 struct Etc2SourceRecord {
     uint64_t chainHash;     // the chain in the caches (the RAM cache, TryGetCachedETC2)
