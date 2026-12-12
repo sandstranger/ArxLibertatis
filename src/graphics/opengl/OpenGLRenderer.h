@@ -111,7 +111,7 @@ public:
 	void endFrame() override;
 	void beginFrame() override;
 	
-	// Dynamic lighting in the vertex shader (OpenGL ES 3.0 feature level)
+	// Dynamic lighting in the vertex shader (OpenGL ES 3.2 feature level)
 	size_t getMaxGPULightSetSize() const override;
 	size_t getMaxGPULights() const override { return m_glesLighting ? m_glesMaxLights : 0; }
 	size_t getMaxGPULightSets() const override { return m_glesLighting ? m_glesMaxLightSets : 0; }
@@ -171,8 +171,8 @@ public:
 	bool hasDrawRangeElements() const { return m_hasDrawRangeElements; }
 	bool hasDrawElementsBaseVertex() const {
 #ifdef ANDROID
-		return m_hasDrawElementsBaseVertex
-		       && (glDrawElementsBaseVertexOES != nullptr || glDrawElementsBaseVertexEXT != nullptr);
+		// OpenGL ES 3.2 core (the OpenGL ES 3 feature level)
+		return m_hasDrawElementsBaseVertex && glDrawElementsBaseVertex != nullptr;
 #else
 		return m_hasDrawElementsBaseVertex;
 #endif
@@ -332,7 +332,7 @@ private:
 		GLESProgramAlphaCutout = 1 << 0,
 		GLESProgramFog = 1 << 1,
 		GLESProgramGamma = 1 << 2,
-		GLESProgramLighting = 1 << 3, // OpenGL ES 3.0 feature level only
+		GLESProgramLighting = 1 << 3, // OpenGL ES 3.2 feature level only
 		GLESProgramStageBucketShift = 4,
 		GLESProgramStageBucketCount = 3, // 0, 1 or 3 texture stages
 		GLESProgramVariantCount = GLESProgramStageBucketCount << GLESProgramStageBucketShift

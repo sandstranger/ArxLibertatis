@@ -78,7 +78,25 @@ void unbindBuffer(GLuint buffer);
 #ifdef ANDROID
 void bindIndexBuffer(GLuint buffer);
 void unbindIndexBuffer(GLuint buffer);
+//! Vertex array object 0 with no array enabled and no buffer bound
 void resetVertexArrayState();
+/*!
+ * OpenGL ES 3.2 feature level: one vertex array object per vertex layout (see GLVertexBuffer.cpp).
+ * setGLESVertexLayouts() switches them on for the context, forgetGLESVertexLayouts() drops the names
+ * of a context that is gone, destroyGLESVertexLayouts() deletes them while the context is current.
+ */
+void setGLESVertexLayouts(bool enabled);
+void forgetGLESVertexLayouts();
+void destroyGLESVertexLayouts();
+/*!
+ * Binds the layout's vertex array object for a draw from the bound array buffer, vertices being
+ * the byte offset of the first vertex in it.
+ * \return false for client memory or without layout vertex array objects: vertex array object 0
+ *         is bound then, for switchVertexArray() and the attribute pointers
+ */
+bool bindGLESVertexLayout(int type, const void * vertices);
+//! The same for drawLitTriangles(): the vertices and their lighting from two buffers
+bool bindGLESLitVertexLayout(GLuint vertices, GLuint lighting);
 #endif
 void setVertexArrayTexCoord(int index, const void * coord, size_t stride);
 /*!
@@ -94,6 +112,11 @@ template <>
 inline void setVertexArray(OpenGLRenderer * renderer, const TexturedVertex * vertices, const void * ref) {
 	ARX_UNUSED(vertices);
 
+#ifdef ANDROID
+	if(bindGLESVertexLayout(GL_TexturedVertex, vertices)) {
+		return;
+	}
+#endif
 	if(!switchVertexArray(GL_TexturedVertex, ref, 1, vertices)) {
 		return;
 	}
@@ -124,6 +147,9 @@ inline void setVertexArray(OpenGLRenderer * renderer, const SMY_VERTEX * vertice
 	 * room geometry, so switching between lit and unlit draws of a room needs no new pointers.
 	 * Programs without lighting do not read them.
 	 */
+	if(bindGLESVertexLayout(GL_SMY_VERTEX, vertices)) {
+		return;
+	}
 	const u32 lighting = renderer->hasGLESLighting()
 	                     ? glesAttributeBit(GLESAttributeNormal) | glesAttributeBit(GLESAttributeWorldPosition)
 	                     : 0;
@@ -158,6 +184,11 @@ inline void setVertexArray(OpenGLRenderer * renderer, const SMY_VERTEX * vertice
 
 template <>
 inline void setVertexArray(OpenGLRenderer * renderer, const SMY_VERTEX3 * vertices, const void * ref) {
+#ifdef ANDROID
+	if(bindGLESVertexLayout(GL_SMY_VERTEX3, vertices)) {
+		return;
+	}
+#endif
 	if(!switchVertexArray(GL_SMY_VERTEX3, ref, 3, vertices)) {
 		return;
 	}
@@ -238,16 +269,18 @@ public:
 		bindBuffer(m_buffer);
 		
 #ifdef ANDROID
-		const void * indexData = m_renderer->streamIndices(indices, nbindices);
+		// The vertex array first: the index buffer binding belongs to the vertex array object
 		if(m_renderer->hasDrawElementsBaseVertex()) {
 			// Keep the attribute pointers at the start of the buffer and let the
-			// OES/EXT base-vertex draw apply the offset.
+			// base-vertex draw (OpenGL ES 3.2) apply the offset.
 			setVertexArray<Vertex>(m_renderer, nullptr, this);
+			const void * indexData = m_renderer->streamIndices(indices, nbindices);
 			m_renderer->drawIndexedElements(primitive, indexData, nbindices, offset, count);
 		} else {
 			// No base-vertex draws: move the attribute pointers to the offset instead.
 			const Vertex * baseVertices = reinterpret_cast<const Vertex *>(offset * sizeof(Vertex));
 			setVertexArray<Vertex>(m_renderer, baseVertices, this);
+			const void * indexData = m_renderer->streamIndices(indices, nbindices);
 			m_renderer->drawIndexedElements(primitive, indexData, nbindices, 0, count);
 		}
 #else

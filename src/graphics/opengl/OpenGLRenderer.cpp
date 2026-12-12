@@ -145,15 +145,15 @@ void OpenGLRenderer::initialize() {
 	
 	OpenGLInfo gl;
 #ifdef ANDROID
-	// SDL may return a lower compatible context than requested on some devices.
-	// Keep the shader and texture upload paths aligned with the actual context.
-	if(gl.isES() && !gl.is(3, 0)) {
+	// The OpenGL ES 3 feature level is OpenGL ES 3.2 (GLSL ES 3.20, vertex attrib binding, base
+	// vertex draws): a context below 3.2 gets the OpenGL ES 2.0 feature level instead.
+	if(gl.isES() && !gl.is(3, 2)) {
 		g_useGLES2_0 = true;
 	}
 	// Feature level: the legacy OpenGL ES 2.0 mode uses OpenGL ES 2.0 and its extensions
 	// only, even when the driver created a newer context (Mali and Adreno always do).
-	m_glesIsES3 = gl.isES() && gl.is(3, 0) && !g_useGLES2_0;
-	LogInfo << "OpenGL ES feature level: " << (m_glesIsES3 ? "3.0" : "2.0");
+	m_glesIsES3 = gl.isES() && gl.is(3, 2) && !g_useGLES2_0;
+	LogInfo << "OpenGL ES feature level: " << (m_glesIsES3 ? "3.2" : "2.0");
 	// A failed allocation frees the texture caches first, see GLTexture.cpp.
 	installTextureMemoryNewHandler();
 #endif
@@ -322,21 +322,14 @@ void OpenGLRenderer::initialize() {
 		        gl.has("GL_OES_draw_elements_base_vertex", 3, 2)
 		        || gl.has("GL_EXT_draw_elements_base_vertex");
 #ifdef ANDROID
-		// The OpenGL ES 2.0 feature level moves the attribute pointers instead.
-		m_hasDrawElementsBaseVertex = m_glesIsES3 && hasBaseVertexExtension
-		        && (glDrawElementsBaseVertexOES != nullptr
-		            || glDrawElementsBaseVertexEXT != nullptr);
-		if(m_glesIsES3 && hasBaseVertexExtension && !m_hasDrawElementsBaseVertex) {
-			LogWarning << "Base-vertex extension advertised without a usable GLES entry point";
-		}
+		// Base vertex draws are OpenGL ES 3.2 core. The OpenGL ES 2.0 feature level moves the
+		// attribute pointers instead.
+		ARX_UNUSED(hasBaseVertexExtension);
+		m_hasDrawElementsBaseVertex = m_glesIsES3 && glDrawElementsBaseVertex != nullptr
+		                              && glDrawRangeElementsBaseVertex != nullptr;
 		m_hasDrawRangeElements = m_glesIsES3;
-		if(m_hasDrawElementsBaseVertex) {
-			LogInfo << "GLES indexed draws: "
-			        << (glDrawElementsBaseVertexOES ? "GL_OES_draw_elements_base_vertex" :
-			                                            "GL_EXT_draw_elements_base_vertex");
-		} else {
-			LogInfo << "GLES indexed draws: shifted vertex attributes";
-		}
+		LogInfo << "GLES indexed draws: "
+		        << (m_hasDrawElementsBaseVertex ? "base vertex (OpenGL ES 3.2)" : "shifted vertex attributes");
 #else
 		m_hasDrawElementsBaseVertex = hasBaseVertexExtension;
 		m_hasDrawRangeElements = gl.is(3, 0);
@@ -475,7 +468,7 @@ void OpenGLRenderer::initialize() {
 		            : m_glesMSAAResolveBlit ? "multisampled framebuffer + glBlitFramebuffer resolve"
 		            : "GL_EXT_multisampled_render_to_texture");
 		
-		// Program binaries for the shader cache (OpenGL ES 3.0 feature level only)
+		// Program binaries for the shader cache (OpenGL ES 3.2 feature level only)
 		m_glesProgramBinaryFormats.clear();
 		if(m_glesIsES3 && glGetProgramBinary && glProgramBinary && glProgramParameteri) {
 			GLint count = 0;
@@ -490,7 +483,7 @@ void OpenGLRenderer::initialize() {
 		            : std::to_string(m_glesProgramBinaryFormats.size()) + " format(s)");
 		
 		/*
-		 * Dynamic lighting in the vertex shader (OpenGL ES 3.0 feature level only): light
+		 * Dynamic lighting in the vertex shader (OpenGL ES 3.2 feature level only): light
 		 * data in two uniform blocks, the light set as an integer attribute and 8 vertex
 		 * attributes. The default uniform block only keeps the 6 vectors the other
 		 * programs use as well. The buffers are bound at offset 0, so the offset alignment
@@ -576,9 +569,9 @@ void OpenGLRenderer::initialize() {
 #endif
 	if(gl.isES()) {
 #ifdef ANDROID
-		// Per-sample shading for crisp alpha cutout antialiasing
-		m_hasSampleShading = m_glesIsES3 && gl.has("GL_OES_sample_shading") && glMinSampleShadingOES;
-		LogInfo << "GLES sample shading: " << (m_hasSampleShading ? "GL_OES_sample_shading" : "not supported");
+		// Per-sample shading for crisp alpha cutout antialiasing: OpenGL ES 3.2 core
+		m_hasSampleShading = m_glesIsES3 && glMinSampleShading != nullptr;
+		LogInfo << "GLES sample shading: " << (m_hasSampleShading ? "OpenGL ES 3.2" : "not supported");
 #else
 		m_hasSampleShading = gl.has("GL_OES_sample_shading", 3, 2);
 #endif
@@ -642,7 +635,10 @@ void OpenGLRenderer::reinit() {
 	// A recreated EGL context has fresh bindings, viewport/scissor state and
 	// disabled vertex attributes. Clear the renderer-side caches as well so
 	// the next SetViewport/SetScissor call always reaches the new context.
+	// Its vertex array objects are gone with the old one.
+	forgetGLESVertexLayouts();
 	resetVertexArrayState();
+	setGLESVertexLayouts(m_glesIsES3);
 	viewport = Rect();
 	m_scissor = Rect();
 	maxTextureStage = 0;
@@ -678,8 +674,8 @@ void OpenGLRenderer::reinit() {
 	glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
 	m_glsampleShading = false;
 	if(hasSampleShading()) {
-		glDisable(GL_SAMPLE_SHADING_OES);
-		glMinSampleShadingOES(1.f);
+		glDisable(GL_SAMPLE_SHADING);
+		glMinSampleShading(1.f);
 	}
 	m_glstate.setCull(false);
 	m_glstate.setFog(false);
@@ -793,6 +789,7 @@ void OpenGLRenderer::shutdown() {
 	arx_assert(isInitialized());
 #ifdef ANDROID
 	destroyMultisampleFramebuffer();
+	destroyGLESVertexLayouts();
 	m_glesImmediateVertices.reset();
 	if(m_glesIndexBuffer) {
 		unbindIndexBuffer(m_glesIndexBuffer);
@@ -1449,15 +1446,12 @@ void OpenGLRenderer::drawIndexedElements(Primitive primitive, const void * indic
 		// Only reached when hasDrawElementsBaseVertex() is true, otherwise
 		// BaseGLVertexBuffer::drawIndexed() moves the attribute pointers instead.
 		arx_assert(hasDrawElementsBaseVertex());
+		// OpenGL ES 3.2 core; the range is that of the indices before the base is added
 		const GLint base = GLint(baseVertex);
-		if(range && glDrawRangeElementsBaseVertexOES) {
-			glDrawRangeElementsBaseVertexOES(mode, 0, end, count, GL_UNSIGNED_SHORT, indices, base);
-		} else if(range && glDrawRangeElementsBaseVertexEXT) {
-			glDrawRangeElementsBaseVertexEXT(mode, 0, end, count, GL_UNSIGNED_SHORT, indices, base);
-		} else if(glDrawElementsBaseVertexOES) {
-			glDrawElementsBaseVertexOES(mode, count, GL_UNSIGNED_SHORT, indices, base);
+		if(range) {
+			glDrawRangeElementsBaseVertex(mode, 0, end, count, GL_UNSIGNED_SHORT, indices, base);
 		} else {
-			glDrawElementsBaseVertexEXT(mode, count, GL_UNSIGNED_SHORT, indices, base);
+			glDrawElementsBaseVertex(mode, count, GL_UNSIGNED_SHORT, indices, base);
 		}
 		return;
 	}
@@ -1589,8 +1583,8 @@ void OpenGLRenderer::flushState() {
 		m_glalphaToCoverage = alphaToCoverage;
 	}
 	if(sampleShading != m_glsampleShading) {
-		if(sampleShading) glEnable(GL_SAMPLE_SHADING_OES);
-		else glDisable(GL_SAMPLE_SHADING_OES);
+		if(sampleShading) glEnable(GL_SAMPLE_SHADING);
+		else glDisable(GL_SAMPLE_SHADING);
 		m_glsampleShading = sampleShading;
 	}
 
@@ -1840,7 +1834,7 @@ std::string glesProgramCacheDir() {
 }
 
 /*
- * Program binary cache (OpenGL ES 3.0 feature level)
+ * Program binary cache (OpenGL ES 3.2 feature level)
  *
  * One file per program, named after a hash of the shader sources and the driver
  * identification (vendor, renderer, version strings). The driver can still reject a
@@ -2077,9 +2071,10 @@ GLuint buildGLESProgram(const std::string & vertexSource, const std::string & fr
 
 /*
  * Shader sources are assembled as <prefix><variant defines><body>.
- * The prefix maps the few keywords that differ between GLSL ES 1.00 and 3.00,
+ * The prefix maps the few keywords that differ between GLSL ES 1.00 and 3.20,
  * so both language versions share one body and cannot drift apart.
- * "#version" has to stay on the very first line for GLSL ES 3.00.
+ * "#version" has to stay on the very first line for GLSL ES 3.20.
+ * ARX_GLSL_300 marks the GLSL ES 3.x language (3.20 on the OpenGL ES 3.2 feature level).
  */
 const char * const glesShaderPrefix100 =
 	"#define ARX_VS_IN attribute\n"
@@ -2089,7 +2084,7 @@ const char * const glesShaderPrefix100 =
 	"#define ARX_FRAG_COLOR gl_FragColor\n";
 
 const char * const glesShaderPrefix300 =
-	"#version 300 es\n"
+	"#version 320 es\n"
 	"#define ARX_GLSL_300 1\n"
 	"#define ARX_VS_IN in\n"
 	"#define ARX_VARYING_OUT out\n"
@@ -2099,7 +2094,7 @@ const char * const glesShaderPrefix300 =
 
 /*
  * Variants: ARX_STAGES (0, 1 or 3 texture stages), ARX_ALPHA_CUTOUT, ARX_FOG, ARX_GAMMA and
- * ARX_LIGHTING (GLSL ES 3.00 only).
+ * ARX_LIGHTING (GLSL ES 3.20 only).
  * Nothing in the shaders branches on uniforms, values that only depend on uniforms
  * (MVP matrix, fog plane and scale, texture combiner coefficients) come from the CPU.
  * Linear fog is evaluated per vertex: the fog factor is affine in the vertex position,
@@ -2382,7 +2377,7 @@ bool OpenGLRenderer::initializeGLESProgram() {
 
 	// Programs are built once and stay resident (acquireGLESProgram(), see glesProgramDefaultEstimate).
 	// The variants of an ordinary scene are built here, never while rendering; the others on their
-	// first use. On the OpenGL ES 3.0 feature level linked programs are cached on disk when a cache
+	// first use. On the OpenGL ES 3.2 feature level linked programs are cached on disk when a cache
 	// directory is set, so building one is a binary load rather than a compile.
 	m_glesProgramStats = GLESProgramCacheStats();
 	m_glesProgramCacheEnabled = false;
@@ -3264,7 +3259,9 @@ void OpenGLRenderer::drawLitTriangles(const TexturedVertex * vertices, const Tex
 		beforeDraw<TexturedVertex>();
 		m_glesLitDraw = false;
 
-		if(switchVertexArray(GL_TexturedVertexLit, &m_glesLitVertices, 1, nullptr, lightingAttributes)) {
+		if(bindGLESLitVertexLayout(m_glesLitVertices, m_glesLitLighting)) {
+			// OpenGL ES 3.2: the layout's vertex array object holds the formats, both buffers are bound
+		} else if(switchVertexArray(GL_TexturedVertexLit, &m_glesLitVertices, 1, nullptr, lightingAttributes)) {
 			bindBuffer(m_glesLitVertices);
 			glVertexAttribPointer(GLESAttributePosition, 4, GL_FLOAT, GL_FALSE, sizeof(TexturedVertex),
 			                      vertexAttributeOffset(nullptr, offsetof(TexturedVertex, p)));
@@ -3307,7 +3304,7 @@ void OpenGLRenderer::drawLitTriangles(const TexturedVertex * vertices, const Tex
  *    write-back (GL_EXT_multisampled_render_to_texture), the extra samples never reach
  *    memory. The window surface cannot be that texture, so the image needs one more
  *    pass into the window: a glBlitFramebuffer() from a single-sampled framebuffer
- *    around the texture on the OpenGL ES 3.0 feature level (no shader, no draw state),
+ *    around the texture on the OpenGL ES 3.2 feature level (no shader, no draw state),
  *    a full-screen copy draw otherwise.
  *  - Without that extension the multisampled framebuffer is resolved into the window
  *    with glBlitFramebuffer() while its render pass is still open (one pass under ANGLE).
