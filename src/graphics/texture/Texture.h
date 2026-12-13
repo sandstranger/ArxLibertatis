@@ -75,7 +75,7 @@ protected:
 	virtual bool create() = 0;
 	
 	/*!
-	 * A file texture made from the renderer's copy of an earlier load of the same file (ETC2 by source), the image
+	 * A file texture made from the renderer's copy of an earlier load of the same file (ASTC by source), the image
 	 * not loaded: as restore() would make it. False: load it.
 	 */
 	virtual bool restoreBySource() { return false; }

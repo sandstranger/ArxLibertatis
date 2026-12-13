@@ -24,26 +24,27 @@ inline uint64_t FNV1a_Hash(const void* data, size_t size) {
     return hash;
 }
 
-// Bump when the ETC2 the encoder makes of the same pixels changes: every chain is found by a hash this is part of,
-// the old ones are evicted unused. 2: etcpak's indices chosen again against the decoder's clamped values, pure black
-// and white exact (the app's etcpak: app/src/main/jni/etcpaksources/Etc2ExactIndices.cpp); 1 (not hashed): etcpak
-// as it is.
-static const uint32_t ETC2_ENCODER_REVISION = 2;
+#include "AstcTextures.h"
 
-inline uint64_t ComputeTextureHash(const void* dxtData, size_t dxtSize,
+// The ASTC chains are found by a hash the encoder's revision is part of (astctex::EncoderRevision: astc-encoder's
+// version, the interface's revision, the launcher's quality and footprint): another encoder or setting makes other
+// keys, the old chains are evicted unused. The format hashed is the GL format, which names the footprint.
+
+inline uint64_t ComputeTextureHash(const void* pixels, size_t pixelBytes,
                                    int width, int height, int format) {
-    uint64_t h = FNV1a_Hash(dxtData, dxtSize);
+    uint64_t h = FNV1a_Hash(pixels, pixelBytes);
     h ^= FNV1a_Hash(&width, sizeof(width));
     h ^= FNV1a_Hash(&height, sizeof(height));
     h ^= FNV1a_Hash(&format, sizeof(format));
-    h ^= FNV1a_Hash(&ETC2_ENCODER_REVISION, sizeof(ETC2_ENCODER_REVISION)) * 31;
+    const uint32_t encoderRevision = astctex::EncoderRevision();
+    h ^= FNV1a_Hash(&encoderRevision, sizeof(encoderRevision)) * 31;
     return h;
 }
 
 struct RamCacheEntry {
     uint64_t hash;
-    uint8_t* etc2Data;
-    size_t etc2Size;
+    uint8_t* blobData;
+    size_t blobSize;
     uint32_t width;
     uint32_t height;
     uint32_t format;
@@ -61,8 +62,8 @@ struct CacheEntry {
 struct CacheWriteJob {
     std::string cachePath;
     std::string tempPath;
-    uint8_t* etc2Data;
-    size_t etc2Size;
+    uint8_t* blobData;
+    size_t blobSize;
     uint64_t hash;
     uint32_t width;
     uint32_t height;
@@ -80,23 +81,23 @@ public:
     void Init(const char* cacheDir, uint64_t maxSizeBytes = 512ULL * 1024ULL * 1024ULL);
     void Shutdown();
 
-    bool TryGetCachedETC2(const char* textureName,
+    bool TryGetCached(const char* textureName,
                           const void* dxtData, size_t dxtSize,
                           int width, int height, int format, int mipCount,
                           std::vector<uint8_t>& outBuffer, size_t* outSize);
 
     // The same with the hash of ComputeTextureHash computed once by the caller: it reads every byte
     // of the source image, which is slow with 64 bit multiplies on ARMv7.
-    bool TryGetCachedETC2(uint64_t hash, int width, int height, int format, int mipCount,
+    bool TryGetCached(uint64_t hash, int width, int height, int format, int mipCount,
                           std::vector<uint8_t>& outBuffer, size_t* outSize);
 
     void SaveToCacheAsync(const char* textureName,
                           const void* dxtData, size_t dxtSize,
                           int width, int height, int format, int mipCount,
-                          const void* etc2Data, size_t etc2Size);
+                          const void* blobData, size_t blobSize);
 
     void SaveToCacheAsync(uint64_t hash, int width, int height, int format, int mipCount,
-                          const void* etc2Data, size_t etc2Size);
+                          const void* blobData, size_t blobSize);
 
     // By source (GLTexture::restoreBySource): a small record under a key of a texture's file and processing,
     // naming its chain in this cache, so that the next load neither decodes the image nor hashes it.
@@ -110,7 +111,7 @@ public:
     bool TryGetFromRamCache(uint64_t hash,
                             std::vector<uint8_t>& outBuffer, size_t* outSize);
 
-    void SaveToRamCache(uint64_t hash, const void* etc2Data, size_t etc2Size,
+    void SaveToRamCache(uint64_t hash, const void* blobData, size_t blobSize,
                         uint32_t width, uint32_t height, uint32_t format);
     void EvictRamCacheIfNeeded();
     size_t GetRamCacheSize() const { return m_ramCacheCurrentSize; }

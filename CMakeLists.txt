@@ -14,7 +14,7 @@ set (CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS ON)
 
-include_directories(SYSTEM ${ETC_PAK_INCLUDE_DIR} ${ENET_INCLUDE_DIR})
+include_directories(SYSTEM ${ENET_INCLUDE_DIR})
 
 # Define configuration options
 
@@ -1620,7 +1620,7 @@ endif()
 if (ANDROID)
 	add_library (arx SHARED "${ARX_SOURCES}" "${ALL_INCLUDES}" "${CMAKE_CURRENT_SOURCE_DIR}/src/glad/glad.c")
     # GLES calls are resolved from the active SDL/EGL context through GLAD.
-    target_link_libraries(arx "${ARX_LIBRARIES}" AndroidGraphicsLayer etcpak ${ENET_LIBRARY})
+    target_link_libraries(arx "${ARX_LIBRARIES}" AndroidGraphicsLayer astctex ${ENET_LIBRARY})
     target_compile_definitions(arx PRIVATE GL_GLEXT_PROTOTYPES=1)
 else()
     add_executable_shared(arx "${ARX_SOURCES}" "${ARX_LIBRARIES}" "${ALL_INCLUDES}")

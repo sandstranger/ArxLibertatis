@@ -37,8 +37,7 @@
 #include <cstring>
 
 #include "TextureCache.h"
-#include "Decode.hpp"
-#include "ProcessRGB.hpp"
+#include "AstcTextures.h"
 #include "SDL_log.h"
 
 #ifdef ANDROID
@@ -51,28 +50,26 @@ extern bool g_useGLES2_0;
 static constexpr bool g_useGLES2_0 = false;
 #endif
 
-// Scratch memory of the ETC2 transcode, guarded by s_textureBuffersMutex. It grows to the largest
-// texture being converted. It used to reserve 80 MB at the first upload and keep it for good, a good
-// part of what a 32 bit process has; now it goes back to the system when the uploads stop for a
-// while (trimTextureUploadMemoryIfIdle) and on low memory (releaseTextureUploadMemory).
-static std::vector<uint8_t> s_decodeBuffer;   // the base level, BGRA padded to whole blocks
-static std::vector<uint8_t> s_mipRgbaBuffer;  // the next mip level
-static std::vector<uint8_t> s_etc2Buffer;     // the compressed mip chain, compressed or from a cache
+// Scratch memory of the ASTC compression, guarded by s_textureBuffersMutex. It grows to the largest texture being
+// compressed and goes back to the system when the uploads stop for a while (trimTextureUploadMemoryIfIdle) and on low
+// memory (releaseTextureUploadMemory); so do AstcTextures' codec contexts.
+static std::vector<uint8_t> s_rgbaBuffer;     // the base level as RGBA, for the formats of fewer than 4 bytes a texel
+static std::vector<uint8_t> s_astcBuffer;     // the compressed mip chain, compressed or from a cache
 static std::mutex s_textureBuffersMutex;
 // Set while this thread uses the buffers: the out of memory handler runs in the thread whose
 // allocation failed and must not free them under the upload.
 static thread_local bool s_usingTextureBuffers = false;
-// Frames since the last ETC2 upload, render thread only.
+// Frames since the last ASTC upload, render thread only.
 static unsigned s_framesSinceTextureUpload = 0;
 // Set by the launcher through setTextureData() (JNA, on the java side's thread). The texture cache is started on the render
 // thread with the next texture upload: started on the java side's thread it raced the render thread's use of it.
-static std::atomic<bool> s_enableETC2TextureSupport(true);
+static std::atomic<bool> s_enableASTCTextureSupport(true);
 static std::mutex s_textureCacheDirMutex;
 static std::string s_textureCacheDir;
 static std::atomic<bool> s_textureCacheStartRequested(false);
-// ETC2 file textures since the last report (trimTextureUploadMemoryIfIdle), render thread only: taken by source,
-// decoded (and recorded by source)
-static unsigned s_sourceTaken = 0, s_etc2Decoded = 0, s_sourceRecorded = 0;
+// ASTC file textures since the last report (trimTextureUploadMemoryIfIdle), render thread only: taken by source,
+// uploaded otherwise (compressed or from the chain caches) and recorded by source
+static unsigned s_sourceTaken = 0, s_astcUploaded = 0, s_sourceRecorded = 0;
 static uint64_t s_sourceTakenNs = 0;
 
 extern "C" {
@@ -81,11 +78,11 @@ extern "C" {
 __attribute__((used))
 __attribute__((visibility("default")))
 void setTextureData(
-        const int enableEtc2TextureSupport,
+        const int enableASTCTextureSupport,
         const char *pathToTextureCacheDir) {
 
-    s_enableETC2TextureSupport =
-            (enableEtc2TextureSupport != 0);
+    s_enableASTCTextureSupport =
+            (enableASTCTextureSupport != 0);
 
     {
         std::lock_guard<std::mutex> lock(s_textureCacheDirMutex);
@@ -117,6 +114,8 @@ static void startRequestedTextureCache() {
                 30ULL * 1024ULL * 1024ULL * 1024ULL
         );
     }
+
+    SDL_Log("%s", astctex::Describe());
 }
 
 namespace {
@@ -130,14 +129,12 @@ struct TextureBuffersUser {
 
 static size_t FreeTextureBuffersLocked() {
 
-    const size_t bytes = s_decodeBuffer.capacity() +
-                         s_mipRgbaBuffer.capacity() +
-                         s_etc2Buffer.capacity();
+    const size_t bytes = s_rgbaBuffer.capacity() +
+                         s_astcBuffer.capacity();
 
     // swap: clear() and resize(0) keep the capacity
-    std::vector<uint8_t>().swap(s_decodeBuffer);
-    std::vector<uint8_t>().swap(s_mipRgbaBuffer);
-    std::vector<uint8_t>().swap(s_etc2Buffer);
+    std::vector<uint8_t>().swap(s_rgbaBuffer);
+    std::vector<uint8_t>().swap(s_astcBuffer);
 
     return bytes;
 }
@@ -154,6 +151,8 @@ size_t releaseTextureUploadMemory() {
     }
 
     freed += TextureCache::Instance().TryClearRamCache();
+    // the codec contexts no compression is using (about 10 MB each)
+    freed += astctex::ReleaseMemory();
 
     return freed;
 }
@@ -172,10 +171,13 @@ void trimTextureUploadMemoryIfIdle() {
         return;
     }
 
-    if (s_sourceTaken + s_etc2Decoded > 0) {
-        SDL_Log("ETC2 textures: %u taken by source in %.0f ms, %u decoded (%u recorded by source)",
-                s_sourceTaken, s_sourceTakenNs / 1e6, s_etc2Decoded, s_sourceRecorded);
-        s_sourceTaken = s_etc2Decoded = s_sourceRecorded = 0;
+    if (s_sourceTaken + s_astcUploaded > 0) {
+        const astctex::Stats stats = astctex::TakeStats();
+        SDL_Log("ASTC textures: %u taken by source in %.0f ms, %u uploaded (%u recorded by source); "
+                "%u images (%.1f Mtexels) compressed in %.0f ms",
+                s_sourceTaken, s_sourceTakenNs / 1e6, s_astcUploaded, s_sourceRecorded,
+                stats.images, stats.texels / 1e6, stats.ms);
+        s_sourceTaken = s_astcUploaded = s_sourceRecorded = 0;
         s_sourceTakenNs = 0;
     }
 
@@ -183,6 +185,7 @@ void trimTextureUploadMemoryIfIdle() {
     if (lock.owns_lock()) {
         FreeTextureBuffersLocked();
     }
+    astctex::ReleaseMemory();
 }
 
 // A failed operator new gives back what the texture caches hold and tries again; when there is
@@ -239,8 +242,7 @@ static inline size_t BytesPerPixel(Image::Format format) {
     }
 }
 
-// Every pixel opaque: the image takes ETC2 RGB8, 4 bits per pixel, instead of RGBA8 EAC with 8, whose
-// EAC half would only say 255 everywhere. The colors are the same, it is the same ETC2 color block.
+// Every pixel opaque: the encoder takes the alpha as 255 (no bits spent on it, no noise in it).
 static bool IsOpaque(const unsigned char *src, Image::Format format, size_t pixelCount) {
 
     size_t stride;
@@ -281,293 +283,123 @@ static bool IsOpaque(const unsigned char *src, Image::Format format, size_t pixe
     return all == 255;
 }
 
-// To BGRA, the byte order etcpak reads. The mip levels stay in that order down to the last one (the
-// box filter treats the channels alike): the two red/blue swaps over every level before and after its
-// compression are gone.
-static inline bool ConvertRawToBgra(
-        const unsigned char *src,
-        uint8_t *dst,
-        Image::Format format,
-        int width,
-        int height,
-        int dstStridePixels) {
+// The image as the 4 byte texels the encoder reads: R8G8B8A8 and B8G8R8A8 as they are (the encoder's swizzle takes
+// either order), the others expanded to RGBA in s_rgbaBuffer (s_textureBuffersMutex held). Null for a format it does
+// not know.
+static const uint8_t *AstcSourceTexels(const unsigned char *src, Image::Format format, int width, int height,
+                                       astctex::Order *order) {
 
-    const size_t strideBytes = static_cast<size_t>(dstStridePixels) * 4;
-    const size_t srcPixelBytes = BytesPerPixel(format);
-    const size_t srcStrideBytes = static_cast<size_t>(width) * srcPixelBytes;
+    *order = astctex::Order::RGBA;
 
-    if (srcPixelBytes == 0) {
-        return false;
+    if (format == Image::Format_R8G8B8A8) {
+        return src;
+    }
+    if (format == Image::Format_B8G8R8A8) {
+        *order = astctex::Order::BGRA;
+        return src;
     }
 
-    for (int y = 0; y < height; ++y) {
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    uint8_t *d = EnsureBuffer(s_rgbaBuffer, pixelCount * 4);
+    const unsigned char *s = src;
 
-        const unsigned char *s = src + static_cast<size_t>(y) * srcStrideBytes;
-        uint8_t *d = dst + static_cast<size_t>(y) * strideBytes;
-
-        switch (format) {
-
-            case Image::Format_B8G8R8A8:
-                memcpy(d, s, static_cast<size_t>(width) * 4);
-                break;
-
-            case Image::Format_R8G8B8A8:
-                for (int x = 0; x < width; ++x, s += 4, d += 4) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
-                }
-                break;
-
-            case Image::Format_R8G8B8:
-                for (int x = 0; x < width; ++x, s += 3, d += 4) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
-                }
-                break;
-
-            case Image::Format_B8G8R8:
-                for (int x = 0; x < width; ++x, s += 3, d += 4) {
-                    d[0] = s[0];
-                    d[1] = s[1];
-                    d[2] = s[2];
-                    d[3] = 255;
-                }
-                break;
-
-            case Image::Format_L8:
-                for (int x = 0; x < width; ++x, s += 1, d += 4) {
-                    d[0] = s[0];
-                    d[1] = s[0];
-                    d[2] = s[0];
-                    d[3] = 255;
-                }
-                break;
-
-            case Image::Format_A8:
-                for (int x = 0; x < width; ++x, s += 1, d += 4) {
-                    d[0] = 255;
-                    d[1] = 255;
-                    d[2] = 255;
-                    d[3] = s[0];
-                }
-                break;
-
-            case Image::Format_L8A8:
-                for (int x = 0; x < width; ++x, s += 2, d += 4) {
-                    d[0] = s[0];
-                    d[1] = s[0];
-                    d[2] = s[0];
-                    d[3] = s[1];
-                }
-                break;
-
-            default:
-                return false;
-        }
-    }
-
-    return true;
-}
-
-// The padding up to whole 4x4 blocks repeats the edge pixels. The base level had zeros there: the
-// compressor spent the few colors of the edge blocks on black texels that are never shown.
-static void PadToBlocks(uint8_t *pixels, int logicalW, int logicalH, int paddedW, int paddedH) {
-
-    const size_t strideBytes = static_cast<size_t>(paddedW) * 4;
-
-    if (paddedW > logicalW) {
-        for (int y = 0; y < logicalH; ++y) {
-            uint8_t *row = pixels + static_cast<size_t>(y) * strideBytes;
-            const uint8_t *last = row + static_cast<size_t>(logicalW - 1) * 4;
-            for (int x = logicalW; x < paddedW; ++x) {
-                memcpy(row + static_cast<size_t>(x) * 4, last, 4);
+    switch (format) {
+        case Image::Format_R8G8B8:
+            for (size_t i = 0; i < pixelCount; ++i, s += 3, d += 4) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
             }
-        }
+            break;
+        case Image::Format_B8G8R8:
+            for (size_t i = 0; i < pixelCount; ++i, s += 3, d += 4) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+            break;
+        case Image::Format_L8:
+            for (size_t i = 0; i < pixelCount; ++i, s += 1, d += 4) {
+                d[0] = d[1] = d[2] = s[0];
+                d[3] = 255;
+            }
+            break;
+        case Image::Format_A8:
+            for (size_t i = 0; i < pixelCount; ++i, s += 1, d += 4) {
+                d[0] = d[1] = d[2] = 255;
+                d[3] = s[0];
+            }
+            break;
+        case Image::Format_L8A8:
+            for (size_t i = 0; i < pixelCount; ++i, s += 2, d += 4) {
+                d[0] = d[1] = d[2] = s[0];
+                d[3] = s[1];
+            }
+            break;
+        default:
+            return nullptr;
     }
 
-    const uint8_t *lastRow = pixels + static_cast<size_t>(logicalH - 1) * strideBytes;
-    for (int y = logicalH; y < paddedH; ++y) {
-        memcpy(pixels + static_cast<size_t>(y) * strideBytes, lastRow, strideBytes);
-    }
+    return s_rgbaBuffer.data();
 }
 
-static inline int Align4(int x) {
-    return (x + 3) & ~3;
-}
+// A level of the compressed chain: its size in texels (the GL level's), where it starts, its bytes (whole blocks)
+struct AstcMipLevel {
 
-struct Etc2MipLevel {
-
-    int logicalW;
-    int logicalH;
-
-    int paddedW;
-    int paddedH;
+    int width;
+    int height;
 
     size_t offset;
     size_t compressedSize;
 };
 
 static inline void ComputeMipChain(
-        int baseLogicalW,
-        int baseLogicalH,
-        size_t blockBytes,
-        std::vector<Etc2MipLevel> &outLevels) {
+        int baseWidth,
+        int baseHeight,
+        astctex::Footprint footprint,
+        std::vector<AstcMipLevel> &outLevels) {
 
     outLevels.clear();
 
-    int logicalW = baseLogicalW;
-    int logicalH = baseLogicalH;
+    int width = baseWidth;
+    int height = baseHeight;
 
     size_t offset = 0;
 
     for (;;) {
 
-        Etc2MipLevel level;
+        AstcMipLevel level;
 
-        level.logicalW = logicalW;
-        level.logicalH = logicalH;
-        level.paddedW = Align4(logicalW);
-        level.paddedH = Align4(logicalH);
+        level.width = width;
+        level.height = height;
         level.offset = offset;
-        level.compressedSize = static_cast<size_t>(level.paddedW / 4) *
-                               static_cast<size_t>(level.paddedH / 4) *
-                               blockBytes;
+        level.compressedSize = astctex::LevelSize(width, height, footprint);
 
         outLevels.push_back(level);
 
         offset += level.compressedSize;
 
-        if (logicalW == 1 && logicalH == 1) {
+        if (width == 1 && height == 1) {
             break;
         }
 
-        logicalW = (logicalW > 1) ? (logicalW >> 1) : 1;
-        logicalH = (logicalH > 1) ? (logicalH >> 1) : 1;
+        width = (width > 1) ? (width >> 1) : 1;
+        height = (height > 1) ? (height >> 1) : 1;
     }
 }
 
-static inline void DownsampleAndPad2x2(
-        const uint8_t *src,
-        int srcLogicalW,
-        int srcLogicalH,
-        int srcPaddedW,
+// The footprint of a file texture: the launcher's (MOBILERPGPACK_ASTC_BLOCK) for the world's textures, 4x4 for what is
+// looked at 1:1 - the interface and every texture without mip levels (menus, fonts, the loading screens), where larger
+// blocks smear the edges.
+static astctex::Footprint AstcFootprintFor(bool wantMipmaps, const res::path &file) {
 
-        uint8_t *dst,
-        int dstLogicalW,
-        int dstLogicalH,
-        int dstPaddedW,
-        int dstPaddedH) {
-
-    const size_t srcStrideBytes = static_cast<size_t>(srcPaddedW) * 4;
-    const size_t dstStrideBytes = static_cast<size_t>(dstPaddedW) * 4;
-
-    for (int y = 0; y < dstLogicalH; ++y) {
-
-        const int sy0 = y * 2;
-        const int sy1 = (sy0 + 1 < srcLogicalH) ? (sy0 + 1) : (srcLogicalH - 1);
-
-        const uint8_t *row0 = src + static_cast<size_t>(sy0) * srcStrideBytes;
-        const uint8_t *row1 = src + static_cast<size_t>(sy1) * srcStrideBytes;
-
-        uint8_t *dstRow = dst + static_cast<size_t>(y) * dstStrideBytes;
-
-        for (int x = 0; x < dstLogicalW; ++x) {
-
-            const int sx0 = x * 2;
-            const int sx1 = (sx0 + 1 < srcLogicalW) ? (sx0 + 1) : (srcLogicalW - 1);
-
-            const uint8_t *p00 = row0 + static_cast<size_t>(sx0) * 4;
-            const uint8_t *p01 = row0 + static_cast<size_t>(sx1) * 4;
-            const uint8_t *p10 = row1 + static_cast<size_t>(sx0) * 4;
-            const uint8_t *p11 = row1 + static_cast<size_t>(sx1) * 4;
-
-            uint8_t *out = dstRow + static_cast<size_t>(x) * 4;
-
-            for (int c = 0; c < 4; ++c) {
-                out[c] = static_cast<uint8_t>(
-                        (static_cast<uint32_t>(p00[c]) + static_cast<uint32_t>(p01[c]) +
-                         static_cast<uint32_t>(p10[c]) + static_cast<uint32_t>(p11[c]) + 2) >> 2);
-            }
-        }
+    if (!wantMipmaps || file.string().compare(0, 15, "graph/interface") == 0) {
+        return astctex::DetailFootprint();
     }
 
-    PadToBlocks(dst, dstLogicalW, dstLogicalH, dstPaddedW, dstPaddedH);
-}
-
-// Compresses the mip chain into s_etc2Buffer, s_textureBuffersMutex held.
-static bool CompressEtc2MipChain(
-        const unsigned char *srcData,
-        Image::Format format,
-        const std::vector<Etc2MipLevel> &levels,
-        int numLevels,
-        GLenum etc2Format,
-        size_t totalCompressedSize) {
-
-    const Etc2MipLevel &base = levels[0];
-
-    const size_t baseSize = static_cast<size_t>(base.paddedW) *
-                            static_cast<size_t>(base.paddedH) * 4;
-
-    // Level 1 is the largest one after the base: the two buffers take turns, every later level
-    // fits in either of them.
-    const size_t nextSize = (numLevels > 1)
-            ? static_cast<size_t>(levels[1].paddedW) * static_cast<size_t>(levels[1].paddedH) * 4
-            : 0;
-
-    uint8_t *cur = EnsureBuffer(s_decodeBuffer, baseSize);
-    uint8_t *nxt = (nextSize > 0) ? EnsureBuffer(s_mipRgbaBuffer, nextSize) : nullptr;
-    uint8_t *etc2Blob = EnsureBuffer(s_etc2Buffer, totalCompressedSize);
-
-    if (!ConvertRawToBgra(srcData, cur, format, base.logicalW, base.logicalH, base.paddedW)) {
-        return false;
-    }
-
-    PadToBlocks(cur, base.logicalW, base.logicalH, base.paddedW, base.paddedH);
-
-    for (int i = 0; i < numLevels; ++i) {
-
-        const Etc2MipLevel &level = levels[i];
-
-        const uint32_t blocks = static_cast<uint32_t>(
-                static_cast<size_t>(level.paddedW / 4) * static_cast<size_t>(level.paddedH / 4));
-
-        if (etc2Format == GL_COMPRESSED_RGB8_ETC2) {
-            CompressEtc2Rgb(
-                    reinterpret_cast<const uint32_t *>(cur),
-                    reinterpret_cast<uint64_t *>(etc2Blob + level.offset),
-                    blocks,
-                    static_cast<uint32_t>(level.paddedW),
-                    true
-            );
-        } else {
-            CompressEtc2Rgba(
-                    reinterpret_cast<const uint32_t *>(cur),
-                    reinterpret_cast<uint64_t *>(etc2Blob + level.offset),
-                    blocks,
-                    static_cast<uint32_t>(level.paddedW),
-                    true
-            );
-        }
-
-        if (i + 1 >= numLevels) {
-            break;
-        }
-
-        const Etc2MipLevel &next = levels[i + 1];
-
-        DownsampleAndPad2x2(
-                cur, level.logicalW, level.logicalH, level.paddedW,
-                nxt, next.logicalW, next.logicalH, next.paddedW, next.paddedH
-        );
-
-        std::swap(cur, nxt);
-    }
-
-    return true;
+    return astctex::WorldFootprint();
 }
 
 static void SetTextureSwizzle(GLint r, GLint g, GLint b, GLint a) {
@@ -577,19 +409,20 @@ static void SetTextureSwizzle(GLint r, GLint g, GLint b, GLint a) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, a);
 }
 
-// What UploadAsEtc2 uploaded: the chain's key in the caches, its size, format and levels
-struct Etc2UploadInfo {
+// What UploadAsAstc uploaded: the chain's key in the caches, its size, format and levels
+struct AstcUploadInfo {
     uint64_t chainHash = 0;
     size_t chainSize = 0;
-    GLenum etc2Format = GL_NONE;
+    GLenum astcFormat = GL_NONE;
     int numLevels = 0;
 };
 
-static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vector<Etc2MipLevel> &levels,
-                            int numLevels, GLenum etc2Format, const uint8_t *etc2Blob);
+static bool UploadAstcChain(OpenGLRenderer *renderer, GLuint tex, const std::vector<AstcMipLevel> &levels,
+                            int numLevels, GLenum astcFormat, const uint8_t *astcBlob);
 
 /*
- * ETC2 upload.
+ * ASTC upload: the image compressed with its mip levels (AstcTextures), or the chain an earlier upload of the same
+ * pixels left in the RAM or disk cache.
  *
  * IMPORTANT:
  *
@@ -598,7 +431,7 @@ static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vec
  *
  * OpenGLRenderer is explicitly passed in from GLTexture::upload().
  */
-static bool UploadAsEtc2(
+static bool UploadAsAstc(
         OpenGLRenderer *renderer,
         GLuint tex,
         int width,
@@ -606,7 +439,8 @@ static bool UploadAsEtc2(
         const unsigned char *srcData,
         Image::Format format,
         bool wantMipmaps,
-        Etc2UploadInfo *info = nullptr) {
+        astctex::Footprint footprint,
+        AstcUploadInfo *info = nullptr) {
 
     if (renderer == nullptr ||
         tex == GL_NONE ||
@@ -626,15 +460,14 @@ static bool UploadAsEtc2(
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
     const size_t rawSourceSize = pixelCount * bytesPerPixel;
 
-    const GLenum etc2Format = IsOpaque(srcData, format, pixelCount)
-            ? GL_COMPRESSED_RGB8_ETC2
-            : GL_COMPRESSED_RGBA8_ETC2_EAC;
+    const bool opaque = IsOpaque(srcData, format, pixelCount);
 
-    const size_t blockBytes = (etc2Format == GL_COMPRESSED_RGB8_ETC2) ? 8 : 16;
+    // (a linear format: Arx's shaders take the texels as they are, as from the RGBA8 textures)
+    const GLenum astcFormat = static_cast<GLenum>(astctex::GLFormat(footprint, false));
 
-    std::vector<Etc2MipLevel> levels;
+    std::vector<AstcMipLevel> levels;
 
-    ComputeMipChain(width, height, blockBytes, levels);
+    ComputeMipChain(width, height, footprint, levels);
 
     const int numLevels = wantMipmaps ? static_cast<int>(levels.size()) : 1;
 
@@ -645,11 +478,13 @@ static bool UploadAsEtc2(
     }
 
     // Computed once for both caches, it reads every byte of the image (64 bit multiplies, slow on
-    // ARMv7); it was computed three times per texture. A texture without its mip levels is another
-    // entry: with one key for both, the disk cache threw the entry away whenever the other kind of
-    // the same image was loaded.
+    // ARMv7). A texture without its mip levels is another entry: with one key for both, the disk
+    // cache threw the entry away whenever the other kind of the same image was loaded. The image's
+    // own format is part of it: the same bytes as L8 and as A8 are other textures.
     uint64_t hash = ComputeTextureHash(srcData, rawSourceSize, width, height,
-                                       static_cast<int>(etc2Format));
+                                       static_cast<int>(astcFormat));
+
+    hash ^= (static_cast<uint64_t>(format) + 1) * 0xFF51AFD7ED558CCDULL;
 
     if (numLevels == 1 && levels.size() > 1) {
         hash ^= 0x9E3779B97F4A7C15ULL;
@@ -662,24 +497,24 @@ static bool UploadAsEtc2(
     s_framesSinceTextureUpload = 0;
 
     // The caches read into the buffer the compression writes, one buffer less.
-    EnsureBuffer(s_etc2Buffer, totalCompressedSize);
+    EnsureBuffer(s_astcBuffer, totalCompressedSize);
 
     size_t cachedSize = 0;
 
     bool cacheHit =
-            TextureCache::Instance().TryGetFromRamCache(hash, s_etc2Buffer, &cachedSize) &&
+            TextureCache::Instance().TryGetFromRamCache(hash, s_astcBuffer, &cachedSize) &&
             cachedSize == totalCompressedSize;
 
     if (!cacheHit) {
 
         cacheHit =
-                TextureCache::Instance().TryGetCachedETC2(
+                TextureCache::Instance().TryGetCached(
                         hash,
                         width,
                         height,
-                        static_cast<int>(etc2Format),
+                        static_cast<int>(astcFormat),
                         numLevels,
-                        s_etc2Buffer,
+                        s_astcBuffer,
                         &cachedSize
                 ) &&
                 cachedSize == totalCompressedSize;
@@ -688,38 +523,42 @@ static bool UploadAsEtc2(
 
             TextureCache::Instance().SaveToRamCache(
                     hash,
-                    s_etc2Buffer.data(),
+                    s_astcBuffer.data(),
                     cachedSize,
                     width,
                     height,
-                    etc2Format
+                    astcFormat
             );
         }
     }
 
     if (!cacheHit) {
 
-        if (!CompressEtc2MipChain(srcData, format, levels, numLevels, etc2Format,
-                                  totalCompressedSize)) {
+        astctex::Order order;
+        const uint8_t *texels = AstcSourceTexels(srcData, format, width, height, &order);
+
+        if (texels == nullptr ||
+            !astctex::EncodeChain(texels, width, height, 0, order, numLevels, footprint,
+                                  astctex::Content::Color, opaque, s_astcBuffer.data())) {
             return false;
         }
 
         TextureCache::Instance().SaveToRamCache(
                 hash,
-                s_etc2Buffer.data(),
+                s_astcBuffer.data(),
                 totalCompressedSize,
                 width,
                 height,
-                etc2Format
+                astcFormat
         );
 
         TextureCache::Instance().SaveToCacheAsync(
                 hash,
                 width,
                 height,
-                static_cast<int>(etc2Format),
+                static_cast<int>(astcFormat),
                 numLevels,
-                s_etc2Buffer.data(),
+                s_astcBuffer.data(),
                 totalCompressedSize
         );
     }
@@ -727,53 +566,58 @@ static bool UploadAsEtc2(
     if (info != nullptr) {
         info->chainHash = hash;
         info->chainSize = totalCompressedSize;
-        info->etc2Format = etc2Format;
+        info->astcFormat = astcFormat;
         info->numLevels = numLevels;
     }
 
-    return UploadEtc2Chain(renderer, tex, levels, numLevels, etc2Format, s_etc2Buffer.data());
+    return UploadAstcChain(renderer, tex, levels, numLevels, astcFormat, s_astcBuffer.data());
 }
 
 // The compressed chain (levels [0, numLevels)) into tex, its sampling set up. s_textureBuffersMutex held.
-static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vector<Etc2MipLevel> &levels,
-                            int numLevels, GLenum etc2Format, const uint8_t *etc2Blob) {
+static bool UploadAstcChain(OpenGLRenderer *renderer, GLuint tex, const std::vector<AstcMipLevel> &levels,
+                            int numLevels, GLenum astcFormat, const uint8_t *astcBlob) {
 
     glBindTexture(
             GL_TEXTURE_2D,
             tex
     );
 
-    glTexParameteri(
-            GL_TEXTURE_2D,
-            GL_TEXTURE_BASE_LEVEL,
-            0
-    );
+    // (OpenGL ES 2.0 has no level range: the chain is complete down to 1x1, or a single level sampled without mips)
+    if (!g_useGLES2_0) {
 
-    glTexParameteri(
-            GL_TEXTURE_2D,
-            GL_TEXTURE_MAX_LEVEL,
-            numLevels - 1
-    );
+        glTexParameteri(
+                GL_TEXTURE_2D,
+                GL_TEXTURE_BASE_LEVEL,
+                0
+        );
+
+        glTexParameteri(
+                GL_TEXTURE_2D,
+                GL_TEXTURE_MAX_LEVEL,
+                numLevels - 1
+        );
+    }
 
     for (int i = 0;
          i < numLevels;
          ++i) {
 
-        const Etc2MipLevel &L =
+        const AstcMipLevel &L =
                 levels[i];
 
+        // the level's own size in texels, its data whole blocks (the edge blocks padded by the encoder)
         glCompressedTexImage2D(
                 GL_TEXTURE_2D,
                 i,
 
-                etc2Format,
+                astcFormat,
 
                 static_cast<GLsizei>(
-                        L.logicalW
+                        L.width
                 ),
 
                 static_cast<GLsizei>(
-                        L.logicalH
+                        L.height
                 ),
 
                 0,
@@ -782,7 +626,7 @@ static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vec
                         L.compressedSize
                 ),
 
-                etc2Blob +
+                astcBlob +
                 L.offset
         );
 
@@ -792,20 +636,21 @@ static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vec
         if (error != GL_NO_ERROR) {
 
             SDL_Log(
-                    "ETC2 mip upload failed: "
+                    "ASTC mip upload failed: "
                     "level=%d "
-                    "logical=%dx%d "
-                    "padded=%dx%d "
+                    "size=%dx%d "
+                    "format=0x%04X "
                     "compressedSize=%zu "
                     "error=0x%04X\n",
 
                     i,
 
-                    L.logicalW,
-                    L.logicalH,
+                    L.width,
+                    L.height,
 
-                    L.paddedW,
-                    L.paddedH,
+                    static_cast<unsigned>(
+                            astcFormat
+                    ),
 
                     L.compressedSize,
 
@@ -819,7 +664,9 @@ static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vec
     }
 
     // the texture object may have had a one or two channel image before
-    SetTextureSwizzle(GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA);
+    if (!g_useGLES2_0) {
+        SetTextureSwizzle(GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA);
+    }
 
     glTexParameteri(
             GL_TEXTURE_2D,
@@ -849,35 +696,35 @@ static bool UploadEtc2Chain(OpenGLRenderer *renderer, GLuint tex, const std::vec
 }
 
 /*
- * ETC2 by source.
+ * ASTC by source.
  *
- * What restore() and upload() make of a texture file - its ETC2 chain, the texture's format, flags and sizes -
+ * What restore() and upload() make of a texture file - its ASTC chain, the texture's format, flags and sizes -
  * is the same for the same file bytes (a pak entry: the pak's path, size and time, the entry's place; a file on
- * the disk: its path, size and time), the same flags and color key setting and the same renderer. A record
- * under a key of those names the chain in the texture cache: the next load takes it without reading the file,
- * decoding the image or hashing its pixels.
+ * the disk: its path, size and time), the same flags and color key setting, the same renderer and the same encoder
+ * settings. A record under a key of those names the chain in the texture cache: the next load takes it without
+ * reading the file, decoding the image or hashing its pixels.
  */
 
-// Bump when what a load makes of a file changes in a way the key does not tell (decoding, processing, the
-// ETC2 encoder, this record). 2: the chains keyed on the encoder's revision too (ETC2_ENCODER_REVISION,
-// TextureCache.h): the records of version 1 name the chains etcpak made as it is.
-static const uint32_t ETC2_SOURCE_VERSION = 2;
+// Bump when what a load makes of a file changes in a way the key does not tell (decoding, processing, this record).
+// 3: the chains are ASTC (AstcTextures), the encoder's revision and settings in the key; 2: ETC2 keyed on etcpak's
+// revision; 1: ETC2 as etcpak made it.
+static const uint32_t ASTC_SOURCE_VERSION = 3;
 
-struct Etc2SourceRecord {
-    uint64_t chainHash;     // the chain in the caches (the RAM cache, TryGetCachedETC2)
+struct AstcSourceRecord {
+    uint64_t chainHash;     // the chain in the caches (the RAM cache, TryGetCached)
     uint32_t chainSize;
     int32_t imageW;         // restore()'s image: m_size, m_format
     int32_t imageH;
     int32_t imageFormat;
     int32_t uploadFormat;   // m_format and m_flags after upload()'s conversions
     uint32_t flags;
-    int32_t storedW;        // the upload: the stored size, the ETC2 format, the levels
+    int32_t storedW;        // the upload: the stored size, the ASTC format (it names the footprint), the levels
     int32_t storedH;
-    int32_t etc2Format;
+    int32_t astcFormat;
     int32_t levels;
 };
 
-static uint64_t Etc2SourceKey(OpenGLRenderer *renderer, const res::path &file, Texture::TextureFlags flags) {
+static uint64_t AstcSourceKey(OpenGLRenderer *renderer, const res::path &file, Texture::TextureFlags flags) {
 
     if (g_resources == nullptr) {
         return 0;
@@ -890,12 +737,14 @@ static uint64_t Etc2SourceKey(OpenGLRenderer *renderer, const res::path &file, T
     }
 
     const uint32_t params[] = {
-            ETC2_SOURCE_VERSION,
+            ASTC_SOURCE_VERSION,
+            astctex::EncoderRevision(),
             static_cast<uint32_t>(flags),
             (flags & Texture::ApplyColorKey) ? (config.video.colorkeyAntialiasing ? 1u : 2u) : 0u,
             renderer->hasIntensityTextures() ? 1u : 0u,
             renderer->hasBGRTextureTransfer() ? 1u : 0u,
             renderer->hasTextureNPOT() ? 1u : 0u,
+            g_useGLES2_0 ? 1u : 0u,
     };
 
     std::string key = stamp;
@@ -907,11 +756,14 @@ static uint64_t Etc2SourceKey(OpenGLRenderer *renderer, const res::path &file, T
     return hash != 0 ? hash : 1;
 }
 
-static bool Etc2SourceRecordValid(const Etc2SourceRecord &rec) {
+static bool AstcSourceRecordValid(const AstcSourceRecord &rec, std::vector<AstcMipLevel> &levels) {
+
+    astctex::Footprint footprint;
+    bool srgb = false;
 
     if (rec.imageW <= 0 || rec.imageH <= 0 || rec.storedW < rec.imageW || rec.storedH < rec.imageH ||
         rec.storedW > 16384 || rec.storedH > 16384 || rec.levels < 1 || rec.levels > 16 ||
-        (rec.etc2Format != GL_COMPRESSED_RGB8_ETC2 && rec.etc2Format != GL_COMPRESSED_RGBA8_ETC2_EAC) ||
+        !astctex::FromGLFormat(static_cast<uint32_t>(rec.astcFormat), &footprint, &srgb) || srgb ||
         rec.imageFormat < 0 || rec.imageFormat >= Image::Format_Num || rec.uploadFormat < 0 ||
         rec.uploadFormat >= Image::Format_Num ||
         BytesPerPixel(static_cast<Image::Format>(rec.imageFormat)) == 0 ||
@@ -919,8 +771,7 @@ static bool Etc2SourceRecordValid(const Etc2SourceRecord &rec) {
         return false;
     }
 
-    std::vector<Etc2MipLevel> levels;
-    ComputeMipChain(rec.storedW, rec.storedH, rec.etc2Format == GL_COMPRESSED_RGB8_ETC2 ? 8 : 16, levels);
+    ComputeMipChain(rec.storedW, rec.storedH, footprint, levels);
 
     if (rec.levels > static_cast<int>(levels.size())) {
         return false;
@@ -938,7 +789,7 @@ bool GLTexture::restoreBySource() {
 
     m_sourceKey = 0;
 
-    if (g_useGLES2_0 || !s_enableETC2TextureSupport || getFileName().empty()) {
+    if (!s_enableASTCTextureSupport || !renderer->hasTextureASTC() || getFileName().empty()) {
         return false;
     }
 
@@ -947,7 +798,7 @@ bool GLTexture::restoreBySource() {
     const uint64_t startNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
 
-    const uint64_t key = Etc2SourceKey(renderer, getFileName(), m_flags);
+    const uint64_t key = AstcSourceKey(renderer, getFileName(), m_flags);
 
     if (key == 0) {
         return false;
@@ -955,9 +806,10 @@ bool GLTexture::restoreBySource() {
 
     m_sourceKey = key;    // (not found: upload() records the chain under it)
 
-    Etc2SourceRecord rec;
+    AstcSourceRecord rec;
+    std::vector<AstcMipLevel> levels;
 
-    if (!TextureCache::Instance().TryGetSourceRecord(key, &rec, sizeof(rec)) || !Etc2SourceRecordValid(rec)) {
+    if (!TextureCache::Instance().TryGetSourceRecord(key, &rec, sizeof(rec)) || !AstcSourceRecordValid(rec, levels)) {
         return false;
     }
 
@@ -967,20 +819,20 @@ bool GLTexture::restoreBySource() {
 
     s_framesSinceTextureUpload = 0;
 
-    EnsureBuffer(s_etc2Buffer, rec.chainSize);
+    EnsureBuffer(s_astcBuffer, rec.chainSize);
 
     size_t cachedSize = 0;
 
-    bool found = TextureCache::Instance().TryGetFromRamCache(rec.chainHash, s_etc2Buffer, &cachedSize) &&
+    bool found = TextureCache::Instance().TryGetFromRamCache(rec.chainHash, s_astcBuffer, &cachedSize) &&
                  cachedSize == rec.chainSize;
 
     if (!found) {
-        found = TextureCache::Instance().TryGetCachedETC2(rec.chainHash, rec.storedW, rec.storedH, rec.etc2Format,
-                                                         rec.levels, s_etc2Buffer, &cachedSize) &&
+        found = TextureCache::Instance().TryGetCached(rec.chainHash, rec.storedW, rec.storedH, rec.astcFormat,
+                                                      rec.levels, s_astcBuffer, &cachedSize) &&
                 cachedSize == rec.chainSize;
         if (found) {
-            TextureCache::Instance().SaveToRamCache(rec.chainHash, s_etc2Buffer.data(), cachedSize,
-                                                    rec.storedW, rec.storedH, rec.etc2Format);
+            TextureCache::Instance().SaveToRamCache(rec.chainHash, s_astcBuffer.data(), cachedSize,
+                                                    rec.storedW, rec.storedH, rec.astcFormat);
         }
     }
 
@@ -1006,11 +858,8 @@ bool GLTexture::restoreBySource() {
     glBindTexture(GL_TEXTURE_2D, tex);
     renderer->GetTextureStage(0)->current = this;
 
-    std::vector<Etc2MipLevel> levels;
-    ComputeMipChain(rec.storedW, rec.storedH, rec.etc2Format == GL_COMPRESSED_RGB8_ETC2 ? 8 : 16, levels);
-
-    if (!UploadEtc2Chain(renderer, tex, levels, rec.levels, static_cast<GLenum>(rec.etc2Format),
-                         s_etc2Buffer.data())) {
+    if (!UploadAstcChain(renderer, tex, levels, rec.levels, static_cast<GLenum>(rec.astcFormat),
+                         s_astcBuffer.data())) {
         m_flags = flags;
         return false;
     }
@@ -1185,7 +1034,7 @@ void GLTexture::upload() {
                 ~HasMipmaps;
     }
 
-    const bool isSupportedForEtc2 =
+    const bool isSupportedForAstc =
             (
                     m_format ==
                     Image::Format_R8G8B8A8 ||
@@ -1211,13 +1060,13 @@ void GLTexture::upload() {
 
     startRequestedTextureCache();
 
-    // ETC2 only for textures loaded from files. Textures built at runtime (font glyph
+    // ASTC only for textures loaded from files. Textures built at runtime (font glyph
     // atlases, procedural images) change while the game runs: compressing them on the
-    // CPU again for every update costs time, fills the disk cache with one entry per
-    // version, and EAC artifacts degrade small text.
-    if (!g_useGLES2_0 &&
-        s_enableETC2TextureSupport &&
-        isSupportedForEtc2 &&
+    // CPU again for every update costs time and fills the disk cache with one entry per
+    // version.
+    if (renderer->hasTextureASTC() &&
+        s_enableASTCTextureSupport &&
+        isSupportedForAstc &&
         !getFileName().empty() &&
         m_image.isValid()) {
 
@@ -1236,10 +1085,8 @@ void GLTexture::upload() {
 
         Image extended;
 
-        // Pad to the renderer's actual stored size only. UploadAsEtc2 pads
-        // each compressed block internally; passing block-aligned dimensions
-        // here would incorrectly change the texture's logical size on NPOT
-        // GLES 3 textures.
+        // Pad to the renderer's actual stored size only (a power of two without NPOT support).
+        // The ASTC levels keep their own sizes, the encoder pads the edge blocks itself.
         if (getStoredSize() != getSize()) {
 
             extended.create(
@@ -1259,9 +1106,9 @@ void GLTexture::upload() {
         const bool wantsMip =
                 hasMipmaps();
 
-        Etc2UploadInfo uploadInfo;
+        AstcUploadInfo uploadInfo;
 
-        if (UploadAsEtc2(
+        if (UploadAsAstc(
                 renderer,
                 tex,
                 storedW,
@@ -1269,13 +1116,14 @@ void GLTexture::upload() {
                 srcData,
                 m_format,
                 wantsMip,
+                AstcFootprintFor(wantsMip, getFileName()),
                 &uploadInfo)) {
 
-            s_etc2Decoded++;
+            s_astcUploaded++;
 
             if (sourceKey != 0 && uploadInfo.chainHash != 0) {
                 // the next load of the file takes this chain by source (restoreBySource)
-                Etc2SourceRecord rec;
+                AstcSourceRecord rec;
                 memset(&rec, 0, sizeof(rec));
                 rec.chainHash = uploadInfo.chainHash;
                 rec.chainSize = static_cast<uint32_t>(uploadInfo.chainSize);
@@ -1286,7 +1134,7 @@ void GLTexture::upload() {
                 rec.flags = static_cast<uint32_t>(m_flags);
                 rec.storedW = storedW;
                 rec.storedH = storedH;
-                rec.etc2Format = static_cast<int32_t>(uploadInfo.etc2Format);
+                rec.astcFormat = static_cast<int32_t>(uploadInfo.astcFormat);
                 rec.levels = uploadInfo.numLevels;
                 TextureCache::Instance().SaveSourceRecordAsync(sourceKey, &rec, sizeof(rec));
                 s_sourceRecorded++;

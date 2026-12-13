@@ -150,6 +150,8 @@ public:
 	bool hasSizedTextureFormats() const { return m_hasSizedTextureFormats; }
 	bool hasIntensityTextures() const { return m_hasIntensityTextures; }
 	bool hasBGRTextureTransfer() const { return m_hasBGRTextureTransfer; }
+	//! Whether the context decodes ASTC LDR (core in OpenGL ES 3.2, else GL_KHR_texture_compression_astc_ldr)
+	bool hasTextureASTC() const { return m_hasTextureASTC; }
 	
 	bool hasMapBuffer() const { return m_hasMapBuffer; }
 	bool hasMapBufferRange() const { return m_hasMapBufferRange; }
@@ -222,6 +224,7 @@ private:
 	bool m_hasSizedTextureFormats;
 	bool m_hasIntensityTextures;
 	bool m_hasBGRTextureTransfer;
+	bool m_hasTextureASTC;
 	
 	bool m_hasMapBuffer;
 	bool m_hasMapBufferRange;

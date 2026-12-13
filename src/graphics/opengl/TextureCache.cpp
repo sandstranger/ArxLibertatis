@@ -21,7 +21,8 @@
 
 const static bool g_enableTextureCache = true;
 static const char CACHE_MAGIC[4] = {'T', 'C', '0', '1'};
-static const uint32_t CACHE_VERSION = 1;
+// 2: the chains are ASTC (AstcTextures, app/src/main/jni/astcencsources); version 1 held etcpak's ETC2
+static const uint32_t CACHE_VERSION = 2;
 // A source record (GLTexture.cpp has its own version of what one holds)
 static const char SOURCE_MAGIC[4] = {'T', 'S', 'R', '1'};
 static const uint32_t SOURCE_VERSION = 1;
@@ -341,8 +342,8 @@ void TextureCache::SaveSourceRecordAsync(uint64_t key, const void* record, size_
     }
     job.tempPath = job.cachePath + ".tmp";
     job.hash = key;
-    job.etc2Data = nullptr;
-    job.etc2Size = 0;
+    job.blobData = nullptr;
+    job.blobSize = 0;
     job.width = job.height = job.mipCount = job.format = 0;
     job.timestamp = time(nullptr);
     job.record.assign(bytes, bytes + size);
@@ -376,16 +377,16 @@ bool TextureCache::ValidateCacheFile(const char* path, uint64_t expectedHash,
             (int)header.mipCount == expectedMipCount);
 }
 
-bool TextureCache::TryGetCachedETC2(const char* textureName,
+bool TextureCache::TryGetCached(const char* textureName,
                                       const void* dxtData, size_t dxtSize,
                                       int width, int height, int format, int mipCount,
                                       std::vector<uint8_t>& outBuffer, size_t* outSize) {
     (void)textureName;
     const uint64_t hash = ComputeTextureHash(dxtData, dxtSize, width, height, format);
-    return TryGetCachedETC2(hash, width, height, format, mipCount, outBuffer, outSize);
+    return TryGetCached(hash, width, height, format, mipCount, outBuffer, outSize);
 }
 
-bool TextureCache::TryGetCachedETC2(uint64_t hash, int width, int height, int format, int mipCount,
+bool TextureCache::TryGetCached(uint64_t hash, int width, int height, int format, int mipCount,
                                       std::vector<uint8_t>& outBuffer, size_t* outSize) {
     std::string cachePath = GetCachePath(hash);
     std::string fileName = std::filesystem::path(cachePath).filename().string();
@@ -447,17 +448,17 @@ bool TextureCache::TryGetCachedETC2(uint64_t hash, int width, int height, int fo
 void TextureCache::SaveToCacheAsync(const char* textureName,
                                       const void* dxtData, size_t dxtSize,
                                       int width, int height, int format, int mipCount,
-                                      const void* etc2Data, size_t etc2Size) {
+                                      const void* blobData, size_t blobSize) {
     (void)textureName;
     if (!m_initialized) return;
     const uint64_t hash = ComputeTextureHash(dxtData, dxtSize, width, height, format);
-    SaveToCacheAsync(hash, width, height, format, mipCount, etc2Data, etc2Size);
+    SaveToCacheAsync(hash, width, height, format, mipCount, blobData, blobSize);
 }
 
 void TextureCache::SaveToCacheAsync(uint64_t hash, int width, int height, int format, int mipCount,
-                                      const void* etc2Data, size_t etc2Size) {
+                                      const void* blobData, size_t blobSize) {
     if (!m_initialized) return;
-    if (etc2Data == nullptr || etc2Size == 0) return;
+    if (blobData == nullptr || blobSize == 0) return;
 
     if (m_pendingJobs.load(std::memory_order_relaxed) >= m_maxQueueSize.load(std::memory_order_relaxed)) {
         return;
@@ -471,7 +472,7 @@ void TextureCache::SaveToCacheAsync(uint64_t hash, int width, int height, int fo
         if (m_entries.find(fileName) != m_entries.end()) return;
     }
 
-    const size_t allocSize = BufferPool::AllocationSize(etc2Size);
+    const size_t allocSize = BufferPool::AllocationSize(blobSize);
     {
         // The writer is faster than the compression, this only waits when the disk stalls. A texture
         // larger than the limit waits for an empty queue.
@@ -484,7 +485,7 @@ void TextureCache::SaveToCacheAsync(uint64_t hash, int width, int height, int fo
         m_pendingBytes += allocSize;
     }
 
-    uint8_t* buffer = BufferPool::Instance().Acquire(etc2Size);
+    uint8_t* buffer = BufferPool::Instance().Acquire(blobSize);
     if (!buffer) {
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
@@ -493,7 +494,7 @@ void TextureCache::SaveToCacheAsync(uint64_t hash, int width, int height, int fo
         m_jobDoneCV.notify_all();
         return;
     }
-    memcpy(buffer, etc2Data, etc2Size);
+    memcpy(buffer, blobData, blobSize);
 
     CacheWriteJob job;
     job.cachePath = cachePath;
@@ -504,8 +505,8 @@ void TextureCache::SaveToCacheAsync(uint64_t hash, int width, int height, int fo
     job.mipCount = mipCount;
     job.format = format;
     job.timestamp = time(nullptr);
-    job.etc2Data = buffer;
-    job.etc2Size = etc2Size;
+    job.blobData = buffer;
+    job.blobSize = blobSize;
 
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
@@ -536,7 +537,7 @@ void TextureCache::WorkerThreadFunc() {
 
         if (job.record.empty()) {
             std::lock_guard<std::mutex> lock(m_queueMutex);
-            m_pendingBytes -= BufferPool::AllocationSize(job.etc2Size);
+            m_pendingBytes -= BufferPool::AllocationSize(job.blobSize);
         }
         m_jobDoneCV.notify_all();
         m_pendingJobs.fetch_sub(1, std::memory_order_release);
@@ -564,7 +565,7 @@ void TextureCache::ProcessJob(const CacheWriteJob& job) {
 
     std::ofstream tempFile(job.tempPath, std::ios::binary);
     if (!tempFile) {
-        BufferPool::Instance().Release(job.etc2Data, job.etc2Size);
+        BufferPool::Instance().Release(job.blobData, job.blobSize);
         return;
     }
 
@@ -577,14 +578,14 @@ void TextureCache::ProcessJob(const CacheWriteJob& job) {
     header.mipCount = job.mipCount;
     header.format = job.format;
     header.timestamp = job.timestamp;
-    header.dataSize = (uint32_t)job.etc2Size;
+    header.dataSize = (uint32_t)job.blobSize;
 
     tempFile.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    tempFile.write(reinterpret_cast<const char*>(job.etc2Data), job.etc2Size);
+    tempFile.write(reinterpret_cast<const char*>(job.blobData), job.blobSize);
     tempFile.close();
 
     // the copy is on disk or lost, either way it is not needed any more
-    BufferPool::Instance().Release(job.etc2Data, job.etc2Size);
+    BufferPool::Instance().Release(job.blobData, job.blobSize);
 
     if (!tempFile) {
         std::error_code ec;
@@ -605,7 +606,7 @@ void TextureCache::ProcessJob(const CacheWriteJob& job) {
         CacheEntry entry;
         entry.filename = job.cachePath;
         entry.hash = job.hash;
-        entry.size = sizeof(CacheHeader) + job.etc2Size;
+        entry.size = sizeof(CacheHeader) + job.blobSize;
         entry.lastAccessTime = job.timestamp;
 
         // the same texture may have been queued twice before the first one was written
@@ -656,7 +657,7 @@ bool TextureCache::TryGetFromRamCache(uint64_t hash, std::vector<uint8_t>& outBu
         std::lock_guard<std::mutex> lock(m_ramCacheMutex);
         auto it = m_ramCacheIndex.find(hash);
         if (it == m_ramCacheIndex.end()) return false;
-        dataSize = it->second->etc2Size;
+        dataSize = it->second->blobSize;
     }
 
     if (outBuffer.size() < dataSize) {
@@ -672,8 +673,8 @@ bool TextureCache::TryGetFromRamCache(uint64_t hash, std::vector<uint8_t>& outBu
 
         auto& entry = *it->second;
         // evicted and cached again between the two locks, maybe larger
-        if (entry.etc2Size > outBuffer.size()) return false;
-        dataSize = entry.etc2Size;
+        if (entry.blobSize > outBuffer.size()) return false;
+        dataSize = entry.blobSize;
         m_ramCacheList.splice(m_ramCacheList.begin(), m_ramCacheList, it->second);
 
         static thread_local uint64_t accessCounter = 0;
@@ -681,19 +682,19 @@ bool TextureCache::TryGetFromRamCache(uint64_t hash, std::vector<uint8_t>& outBu
             entry.lastAccessTime = std::chrono::steady_clock::now().time_since_epoch().count();
         }
 
-        memcpy(buffer, entry.etc2Data, dataSize);
+        memcpy(buffer, entry.blobData, dataSize);
     }
 
     *outSize = dataSize;
     return true;
 }
 
-void TextureCache::SaveToRamCache(uint64_t hash, const void* etc2Data, size_t etc2Size,
+void TextureCache::SaveToRamCache(uint64_t hash, const void* blobData, size_t blobSize,
                                     uint32_t width, uint32_t height, uint32_t format) {
-    if (etc2Data == nullptr || etc2Size == 0) return;
+    if (blobData == nullptr || blobSize == 0) return;
 
     // One large texture must not push all the others out, it comes from the disk cache again.
-    const size_t allocSize = BufferPool::AllocationSize(etc2Size);
+    const size_t allocSize = BufferPool::AllocationSize(blobSize);
     if (allocSize > m_ramCacheMaxSize / 2) return;
 
     {
@@ -701,14 +702,14 @@ void TextureCache::SaveToRamCache(uint64_t hash, const void* etc2Data, size_t et
         if (m_ramCacheIndex.find(hash) != m_ramCacheIndex.end()) return;
     }
 
-    uint8_t* buffer = BufferPool::Instance().Acquire(etc2Size);
+    uint8_t* buffer = BufferPool::Instance().Acquire(blobSize);
     if (!buffer) return;
-    memcpy(buffer, etc2Data, etc2Size);
+    memcpy(buffer, blobData, blobSize);
 
     std::lock_guard<std::mutex> lock(m_ramCacheMutex);
 
     if (m_ramCacheIndex.find(hash) != m_ramCacheIndex.end()) {
-        BufferPool::Instance().Release(buffer, etc2Size);
+        BufferPool::Instance().Release(buffer, blobSize);
         return;
     }
 
@@ -716,8 +717,8 @@ void TextureCache::SaveToRamCache(uint64_t hash, const void* etc2Data, size_t et
     auto& entry = m_ramCacheList.front();
 
     entry.hash = hash;
-    entry.etc2Data = buffer;
-    entry.etc2Size = etc2Size;
+    entry.blobData = buffer;
+    entry.blobSize = blobSize;
     entry.width = width;
     entry.height = height;
     entry.format = format;
@@ -737,14 +738,14 @@ void TextureCache::EvictRamCacheIfNeeded() {
         auto& oldest = m_ramCacheList.back();
         m_ramCacheCurrentSize -= oldest.size;
         m_ramCacheIndex.erase(oldest.hash);
-        BufferPool::Instance().Release(oldest.etc2Data, oldest.etc2Size);
+        BufferPool::Instance().Release(oldest.blobData, oldest.blobSize);
         m_ramCacheList.pop_back();
     }
 }
 
 void TextureCache::ReleaseRamCacheEntriesLocked() {
     for (auto& entry : m_ramCacheList) {
-        BufferPool::Instance().Release(entry.etc2Data, entry.etc2Size);
+        BufferPool::Instance().Release(entry.blobData, entry.blobSize);
     }
     m_ramCacheList.clear();
     m_ramCacheIndex.clear();
@@ -783,7 +784,7 @@ void TextureCache::ForceEvictRamCache(float fraction) {
         auto& oldest = m_ramCacheList.back();
         m_ramCacheCurrentSize -= oldest.size;
         m_ramCacheIndex.erase(oldest.hash);
-        BufferPool::Instance().Release(oldest.etc2Data, oldest.etc2Size);
+        BufferPool::Instance().Release(oldest.blobData, oldest.blobSize);
         m_ramCacheList.pop_back();
     }
 }

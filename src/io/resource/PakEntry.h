@@ -54,7 +54,7 @@ public:
 	
 	/*!
 	 * Where the bytes come from - the archive or file with its size and time, the place in it - for the caches
-	 * keyed by a file's source (the ETC2 textures). Empty: not known.
+	 * keyed by a file's source (the ASTC textures). Empty: not known.
 	 */
 	[[nodiscard]] virtual std::string sourceStamp() const { return std::string(); }
 	

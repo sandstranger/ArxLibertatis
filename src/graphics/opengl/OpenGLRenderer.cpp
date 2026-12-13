@@ -96,6 +96,7 @@ OpenGLRenderer::OpenGLRenderer()
 	, m_hasSizedTextureFormats(false)
 	, m_hasIntensityTextures(false)
 	, m_hasBGRTextureTransfer(false)
+	, m_hasTextureASTC(false)
 	, m_hasMapBuffer(false)
 	, m_hasMapBufferRange(false)
 	, m_hasBufferStorage(false)
@@ -303,6 +304,11 @@ void OpenGLRenderer::initialize() {
 #endif        
 		m_hasBGRTextureTransfer = true;
 	}
+	
+	// ASTC LDR: core in OpenGL ES 3.2 (the ES3 feature level's context), an extension anywhere else (the ES 2.0
+	// feature level asks the extension list too: its context may be 3.2 or not)
+	m_hasTextureASTC = (gl.isES() && gl.is(3, 2)) || gl.has("GL_KHR_texture_compression_astc_ldr");
+	LogInfo << "ASTC LDR textures: " << (m_hasTextureASTC ? "yes" : "no");
 	
 	// GL_EXT_texture_filter_anisotropic is available for both OpenGL ES and desktop OpenGL
 	if(gl.has("GL_ARB_texture_filter_anisotropic", 4, 6) || gl.has("GL_EXT_texture_filter_anisotropic")) {

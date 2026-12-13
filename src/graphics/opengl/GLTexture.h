@@ -60,13 +60,13 @@ private:
 	
 	bool isNPOT;
 	
-	// restoreBySource's key when it found no record: upload() records the ETC2 chain under it
+	// restoreBySource's key when it found no record: upload() records the ASTC chain under it
 	uint64_t m_sourceKey = 0;
 	
 	friend class GLTextureStage;
 };
 
-// Scratch memory of the texture uploads (the ETC2 transcode), see GLTexture.cpp.
+// Scratch memory of the texture uploads (the ASTC compression), see GLTexture.cpp.
 
 // Gives it and the texture RAM cache back to the system without waiting for a lock: for the low
 // memory event of another thread and the out of memory handler. Returns the bytes freed.
