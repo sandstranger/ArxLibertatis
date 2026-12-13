@@ -790,6 +790,8 @@ void SoundUpdateThread::update() {
 		}
 	}
 	
+	backend->update();
+	
 	// Update ambiances
 	for(AmbianceList::iterator i = g_ambiances.begin(); i != g_ambiances.end();) {
 		Ambiance * ambiance = *i;

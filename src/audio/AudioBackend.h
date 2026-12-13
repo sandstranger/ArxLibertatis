@@ -91,6 +91,11 @@ public:
 	virtual aalError setListenerEnvironment(const Environment & env) = 0;
 	
 	typedef Source * const * source_iterator;
+	/*!
+	 * Called by the sound update thread after the sources (every 100 ms), with the audio lock held.
+	 */
+	virtual void update() { }
+	
 	virtual source_iterator sourcesBegin() = 0;
 	virtual source_iterator sourcesEnd() = 0;
 	virtual source_iterator deleteSource(source_iterator it) = 0;

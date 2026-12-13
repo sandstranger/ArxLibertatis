@@ -37,12 +37,13 @@ namespace audio {
 
 class Sample;
 class Stream;
+class OpenALBackend;
 
 class OpenALSource final : public Source {
 	
 public:
 	
-	explicit OpenALSource(Sample * sample);
+	OpenALSource(Sample * sample, OpenALBackend * backend);
 	~OpenALSource() override;
 	
 	aalError init(SourcedSample id, OpenALSource * instance, const Channel & channel);
@@ -120,6 +121,8 @@ private:
 	unsigned int * m_refcount; // Reference count for shared buffers
 	
 	float m_volume;
+	
+	OpenALBackend * m_backend; // (its reverb slot is told when this source plays)
 	
 };
 

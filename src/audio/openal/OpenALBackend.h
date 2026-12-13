@@ -37,6 +37,7 @@
 #include "audio/AudioBackend.h"
 #include "audio/AudioTypes.h"
 #include "audio/AudioResource.h"
+#include "core/TimeTypes.h"
 #include "math/Types.h"
 #include "platform/Platform.h"
 
@@ -73,6 +74,13 @@ public:
 	
 	aalError setListenerEnvironment(const Environment & env) override;
 	
+	void update() override;
+	
+	#if ARX_HAVE_OPENAL_EFX
+	//! A source that sends to the reverb slot starts or resumes playing: the slot takes its reverb back if idle
+	void noteReverbSend();
+	#endif
+	
 	source_iterator sourcesBegin() override;
 	source_iterator sourcesEnd() override;
 	source_iterator deleteSource(source_iterator it) override;
@@ -102,6 +110,17 @@ private:
 	bool effectEnabled;
 	ALuint effect;
 	ALuint effectSlot;
+	
+	/*
+	 * OpenAL Soft runs a slot that holds a reverb on every mixer update, whether a source feeds it or not: the slot
+	 * holds the effect only while a source that sends to it plays, plus the reverb's tail (90 dB down), and the null
+	 * effect otherwise.
+	 */
+	bool m_reverbConfigured; // the effect has an environment's properties
+	bool m_reverbBound; // effectSlot holds the effect
+	PlatformInstant m_reverbLastFed;
+	s64 m_reverbTailUs;
+	void bindReverb(bool bound);
 	
 	#endif
 	

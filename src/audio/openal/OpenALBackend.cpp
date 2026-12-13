@@ -45,6 +45,7 @@
 #include "platform/Environment.h"
 #include "platform/Platform.h"
 #include "platform/CrashHandler.h"
+#include "platform/Time.h"
 
 #ifdef ANDROID
 #include <alext.h>
@@ -89,6 +90,10 @@ OpenALBackend::OpenALBackend()
 	, effectEnabled(false)
 	, effect(AL_EFFECT_NULL)
 	, effectSlot(AL_EFFECTSLOT_NULL)
+	, m_reverbConfigured(false)
+	, m_reverbBound(false)
+	, m_reverbLastFed(0)
+	, m_reverbTailUs(0)
 	#endif
 	#if ARX_HAVE_OPENAL_HRTF
 	, m_hasHRTF(false)
@@ -423,7 +428,7 @@ Source * OpenALBackend::createSource(SampleHandle sampleId, const Channel & chan
 		}
 	}
 	
-	OpenALSource * source = new OpenALSource(sample);
+	OpenALSource * source = new OpenALSource(sample, this);
 	
 	SourceHandle index = sources.add(source);
 	
@@ -578,6 +583,9 @@ aalError OpenALBackend::setReverbEnabled(bool enable) {
 		AL_CHECK_ERROR("deleting effect");
 	}
 	
+	// a new slot holds the null effect until a source that sends to it plays
+	m_reverbConfigured = false;
+	m_reverbBound = false;
 	
 	effectEnabled = enable;
 	
@@ -649,16 +657,64 @@ aalError OpenALBackend::setListenerEnvironment(const Environment & env) {
 	
 	#undef ARX_AL_REVERB_SET
 	
+	// How long the reverb rings after its last input: the reflections and late delays, 1.5 times the slowest band's
+	// decay time (90 dB down) and a quarter second
+	const float slowest = alDECAY_TIME * std::max(1.f, alDECAY_HFRATIO);
+	m_reverbTailUs = s64((alREFLECTIONS_DELAY + alLATE_REVERB_DELAY + 1.5f * slowest + 0.25f) * 1000000.f);
+	m_reverbConfigured = true;
+	
 	/*
 	 * With OpenAL Soft this call must come *after* setting up all properties on
-	 * the effect object.
+	 * the effect object. (An idle slot takes the effect when a source sends to it again.)
 	 */
-	alAuxiliaryEffectSloti(effectSlot, AL_EFFECTSLOT_EFFECT, effect);
+	if(m_reverbBound) {
+		alAuxiliaryEffectSloti(effectSlot, AL_EFFECTSLOT_EFFECT, effect);
+	}
 	
 	return AAL_OK;
 }
 
+void OpenALBackend::bindReverb(bool bound) {
+	
+	alAuxiliaryEffectSloti(effectSlot, AL_EFFECTSLOT_EFFECT, bound ? effect : AL_EFFECT_NULL);
+	AL_CHECK_ERROR_N("binding the reverb");
+	m_reverbBound = bound;
+}
+
+void OpenALBackend::noteReverbSend() {
+	
+	if(!effectEnabled || !m_reverbConfigured) {
+		return;
+	}
+	
+	m_reverbLastFed = platform::getTime();
+	if(!m_reverbBound) {
+		bindReverb(true);
+	}
+}
+
+void OpenALBackend::update() {
+	
+	if(!effectEnabled || !m_reverbConfigured) {
+		return;
+	}
+	
+	for(OpenALSource * source : sources) {
+		if(source && source->isPlaying() && (source->getChannel().flags & FLAG_REVERBERATION)) {
+			noteReverbSend();
+			return;
+		}
+	}
+	
+	// no source feeds the slot: once the reverb has rung out, the null effect (which OpenAL Soft skips)
+	if(m_reverbBound && toUs(platform::getTime() - m_reverbLastFed) > m_reverbTailUs) {
+		bindReverb(false);
+	}
+}
+
 #else // !ARX_HAVE_OPENAL_EFX
+
+void OpenALBackend::update() { }
 
 aalError OpenALBackend::setReverbEnabled(bool enable) {
 	return enable ? AAL_ERROR_SYSTEM : AAL_OK;

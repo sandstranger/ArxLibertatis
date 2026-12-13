@@ -18,6 +18,7 @@
  */
 
 #include "audio/openal/OpenALSource.h"
+#include "audio/openal/OpenALBackend.h"
 
 #include <cmath>
 #include <algorithm>
@@ -96,7 +97,7 @@ aalError OpenALSource::sourcePause() {
 	return AAL_OK;
 }
 
-OpenALSource::OpenALSource(Sample * sample) :
+OpenALSource::OpenALSource(Sample * sample, OpenALBackend * backend) :
 	Source(sample),
 	m_tooFar(false),
 	m_streaming(false), m_loadCount(0), m_written(0),
@@ -105,7 +106,8 @@ OpenALSource::OpenALSource(Sample * sample) :
 	m_buffers({ 0 }),
 	m_bufferSizes({ 0 }),
 	m_refcount(nullptr),
-	m_volume(1.f)
+	m_volume(1.f),
+	m_backend(backend)
 { }
 
 OpenALSource::~OpenALSource() {
@@ -472,6 +474,12 @@ aalError OpenALSource::setFalloff(const SourceFalloff & falloff) {
 
 aalError OpenALSource::play(unsigned playCount) {
 	
+	#if ARX_HAVE_OPENAL_EFX
+	if(m_backend && (m_channel.flags & FLAG_REVERBERATION)) {
+		m_backend->noteReverbSend();
+	}
+	#endif
+	
 	if(status != Playing) {
 		
 		LogAL("play(" << playCount << ") vol=" << m_channel.volume);
@@ -568,6 +576,12 @@ aalError OpenALSource::resume() {
 	LogAL("resume");
 	
 	status = Playing;
+	
+	#if ARX_HAVE_OPENAL_EFX
+	if(m_backend && (m_channel.flags & FLAG_REVERBERATION)) {
+		m_backend->noteReverbSend();
+	}
+	#endif
 	
 	if(updateCulling()) {
 		return AAL_OK;
