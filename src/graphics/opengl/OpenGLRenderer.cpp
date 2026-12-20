@@ -57,6 +57,7 @@
 #include "window/RenderWindow.h"
 
 #ifdef ANDROID
+#include "AngleShaderCache.h"
 extern bool g_useGLES2_0;
 
 namespace {
@@ -389,21 +390,25 @@ void OpenGLRenderer::initialize() {
 
 		// Multisampling with the samples resolved in tile memory:
 		//  - GL_EXT_multisampled_render_to_texture renders into a single-sampled texture
-		//    (native Mali, Adreno and PowerVR drivers),
-		//  - without it (ANGLE does not expose the extension on Mali) a multisampled
-		//    framebuffer is resolved into the window with glBlitFramebuffer(): ANGLE turns
-		//    a whole-framebuffer resolve into a resolve attachment of the open render pass.
+		//    (native Mali, Adreno and PowerVR drivers, and ANGLE wherever it lists it),
+		//  - without it a multisampled framebuffer is resolved into the window with
+		//    glBlitFramebuffer().
 		m_glesMaxMSAASamples = 0;
 		m_glesMSAAResolveBlit = false;
 		m_glesMSAABlitANGLE = false;
 		/*
-		 * ANGLE on Vulkan lists GL_EXT_multisampled_render_to_texture on some GPUs (Adreno) even
-		 * where the Vulkan driver lacks VK_EXT_multisampled_render_to_single_sampled, and then
-		 * emulates it with a hidden multisampled image: resolved at the end of each render pass and
-		 * "unresolved" with a full-screen draw when a pass starts by loading. That path also copies
-		 * the resolved texture into the window afterwards (one more full-screen pass). The blit
-		 * resolve below goes straight into the window as a resolve attachment of the open render
-		 * pass, so under ANGLE it comes first whenever it is available.
+		 * Under ANGLE the render-to-texture path comes first too. ANGLE pre-rotates the window
+		 * whenever the device is turned from its natural orientation (a landscape game on a
+		 * phone: the swapchain takes surfaceCaps.currentTransform), and its glBlitFramebuffer()
+		 * becomes a resolve attachment of the open render pass only with no rotation
+		 * (FramebufferVk::blit, ANGLE d107019fd6be): into a rotated window every sample is
+		 * stored and resolved by a separate pass, the immediate-mode cost. Render-to-texture keeps
+		 * the samples in tile memory whatever the window: ANGLE runs it on the driver's
+		 * VK_EXT_multisampled_render_to_single_sampled (Mali: only that way, ANGLE never emulates
+		 * it on ARM's drivers; Adreno: AndroidGraphicsLayer forces it where the driver has it), or
+		 * emulates it with a transient multisampled image resolved at the end of the render pass,
+		 * which costs more only when a pass is interrupted (a full-screen "unresolve" draw when it
+		 * resumes) - a frame here is one cleared pass. One full-screen copy into the window follows.
 		 */
 		const char * glRendererName = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
 		const char * glVersionName = reinterpret_cast<const char *>(glGetString(GL_VERSION));
@@ -415,8 +420,7 @@ void OpenGLRenderer::initialize() {
 		                       && gl.has("GL_OES_rgb8_rgba8")
 		                       && glRenderbufferStorageMultisampleANGLE && glBlitFramebufferANGLE;
 		if(gl.has("GL_EXT_multisampled_render_to_texture")
-		   && glFramebufferTexture2DMultisampleEXT && glRenderbufferStorageMultisampleEXT
-		   && !(angle && (es3Blit || angleBlit))) {
+		   && glFramebufferTexture2DMultisampleEXT && glRenderbufferStorageMultisampleEXT) {
 			GLint maxSamples = 0;
 			glGetIntegerv(GL_MAX_SAMPLES_EXT, &maxSamples);
 			m_glesMaxMSAASamples = std::max(0, int(maxSamples));
@@ -472,7 +476,11 @@ void OpenGLRenderer::initialize() {
 		        << (m_glesMaxMSAASamples <= 1 ? "not supported"
 		            : m_glesMSAABlitANGLE ? "multisampled framebuffer + glBlitFramebufferANGLE resolve"
 		            : m_glesMSAAResolveBlit ? "multisampled framebuffer + glBlitFramebuffer resolve"
-		            : "GL_EXT_multisampled_render_to_texture");
+		            : "GL_EXT_multisampled_render_to_texture")
+		        << (m_glesMaxMSAASamples > 1 && !m_glesMSAAResolveBlit && angle
+		            ? (angle_msrtss_native() ? " (ANGLE: the driver's, in tile memory)"
+		                                     : " (ANGLE: emulated, a transient multisampled image)")
+		            : "");
 		
 		// Program binaries for the shader cache (OpenGL ES 3.2 feature level only)
 		m_glesProgramBinaryFormats.clear();
@@ -3313,7 +3321,8 @@ void OpenGLRenderer::drawLitTriangles(const TexturedVertex * vertices, const Tex
  *    around the texture on the OpenGL ES 3.2 feature level (no shader, no draw state),
  *    a full-screen copy draw otherwise.
  *  - Without that extension the multisampled framebuffer is resolved into the window
- *    with glBlitFramebuffer() while its render pass is still open (one pass under ANGLE).
+ *    with glBlitFramebuffer() while its render pass is still open (one pass under ANGLE
+ *    as long as it does not pre-rotate the window).
  * This also keeps the window surface single-sampled, so Swappy's sync fence before
  * eglSwapBuffers() cannot force ANGLE to store and resolve multisampled data.
  */
