@@ -644,6 +644,19 @@ void OpenGLRenderer::reinit() {
 	m_glesMSAASamples = 0;
 	m_glesMSAASize = Vec2i(0);
 	m_glesMSAAFailed = false;
+	// A multisampled window surface (ArxGame: native drivers with antialiasing on) needs no framebuffer of ours
+	{
+		glBindFramebuffer(GL_FRAMEBUFFER, GL_NONE);
+		GLint sampleBuffers = 0;
+		GLint samples = 0;
+		glGetIntegerv(GL_SAMPLE_BUFFERS, &sampleBuffers);
+		glGetIntegerv(GL_SAMPLES, &samples);
+		m_glesWindowSamples = (sampleBuffers != 0 && samples > 1) ? samples : 0;
+		if(m_glesWindowSamples) {
+			LogInfo << "Using " << m_glesWindowSamples << "x MSAA (the window surface, resolved in tile memory: no "
+			        << "render target, no copy)";
+		}
+	}
 	m_glesMSAAResolveFramebuffer = 0;
 	m_glesMSAAColorBlitVerified = false;
 	m_glesMSAAColorBlitFailed = false;
@@ -3278,8 +3291,10 @@ bool OpenGLRenderer::updateMultisampleFramebuffer() {
 	const bool canResolve = m_glesMSAAResolveBlit || (m_glesCopyProgram && m_glesCopyVertices);
 	const bool wanted = config.video.antialiasing && m_glesMaxMSAASamples > 1 && canResolve
 	                    && !m_glesMSAAFailed && size.x > 0 && size.y > 0;
-	if(!wanted) {
+	if(!wanted || m_glesWindowSamples > 1) {
 		destroyMultisampleFramebuffer();
+		// A multisampled window: its samples are the MSAA (alpha to coverage and sample shading work on it)
+		m_MSAALevel = m_glesWindowSamples;
 		return false;
 	}
 

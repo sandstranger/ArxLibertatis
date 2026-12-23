@@ -419,6 +419,8 @@ private:
 	GLuint m_glesMSAADepth = 0;
 	Vec2i m_glesMSAASize = Vec2i(0);
 	bool m_glesMSAAFailed = false;
+	//! The window surface's own samples (multisampled EGL window: MSAA without a render target), 0 none
+	GLint m_glesWindowSamples = 0;
 	
 	// Single-sampled framebuffer around m_glesMSAAColor, blitted into the window (no storage)
 	GLuint m_glesMSAAResolveFramebuffer = 0;

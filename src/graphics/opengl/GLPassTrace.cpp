@@ -115,7 +115,7 @@ struct ptWindow_t {
 	int frames = 0;
 	int minPasses = 0, maxPasses = 0, minLoads = 0, maxLoads = 0, maxColorLoads = 0, maxDepthLoads = 0;
 	double loadMB = 0, storeMB = 0, copyMB = 0;
-	long long draws = 0, multiDraws = 0, multiDrawParts = 0;
+	long long draws = 0, multiDraws = 0, multiDrawParts = 0, sameStateDraws = 0;
 	int maxDraws = 0;
 	int uploads[PTU_NUM] = {}, maxUploads[PTU_NUM] = {};
 	double uploadMB[PTU_NUM] = {};
@@ -140,6 +140,10 @@ std::string ptFrameText;
 int ptFramePasses, ptFrameLoads, ptFrameColorLoads, ptFrameDepthLoads;
 double ptFrameLoadMB, ptFrameStoreMB, ptFrameCopyMB;
 int ptFrameDraws, ptFrameMultiDraws, ptFrameMultiDrawParts;
+// draws right after a draw with the same state (program, textures, uniforms, blending, depth, culling, vertex arrays,
+// element and uniform buffers, framebuffer): the most a multi draw could merge
+int ptFrameSameStateDraws;
+bool ptDrawStateChanged = true;
 int ptFrameUploads[PTU_NUM];
 double ptFrameUploadMB[PTU_NUM];
 ptWindow_t ptWin;
@@ -408,6 +412,10 @@ void PT_Draw(int parts = 0) {
 	}
 	ptPass.draws++;
 	ptFrameDraws++;
+	if(!ptDrawStateChanged && ptPass.draws > 1) {
+		ptFrameSameStateDraws++;
+	}
+	ptDrawStateChanged = false;
 	if(parts > 0) {
 		ptFrameMultiDraws++;
 		ptFrameMultiDrawParts += parts;
@@ -820,6 +828,7 @@ void APIENTRY pt_glViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
 		ptViewportW = w;
 		ptViewportH = h;
 	}
+	ptDrawStateChanged = true;
 	PT_CALL("glViewport", pt_real_glViewport(x, y, w, h));
 }
 
@@ -831,6 +840,7 @@ void APIENTRY pt_glScissor(GLint x, GLint y, GLsizei w, GLsizei h) {
 		ptScissorW = w;
 		ptScissorH = h;
 	}
+	ptDrawStateChanged = true;
 	PT_CALL("glScissor", pt_real_glScissor(x, y, w, h));
 }
 
@@ -839,6 +849,7 @@ void APIENTRY pt_glEnable(GLenum cap) {
 	if(cap == GL_SCISSOR_TEST && PT_Ours()) {
 		ptScissorOn = true;
 	}
+	ptDrawStateChanged = true;
 	PT_CALL("glEnable", pt_real_glEnable(cap));
 }
 
@@ -847,6 +858,7 @@ void APIENTRY pt_glDisable(GLenum cap) {
 	if(cap == GL_SCISSOR_TEST && PT_Ours()) {
 		ptScissorOn = false;
 	}
+	ptDrawStateChanged = true;
 	PT_CALL("glDisable", pt_real_glDisable(cap));
 }
 
@@ -855,6 +867,7 @@ void APIENTRY pt_glDepthMask(GLboolean m) {
 	if(PT_Ours()) {
 		ptDepthMask = m != GL_FALSE;
 	}
+	ptDrawStateChanged = true;
 	PT_CALL("glDepthMask", pt_real_glDepthMask(m));
 }
 
@@ -863,6 +876,7 @@ void APIENTRY pt_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 	if(PT_Ours()) {
 		ptColorMask = r && g && b && a;
 	}
+	ptDrawStateChanged = true;
 	PT_CALL("glColorMask", pt_real_glColorMask(r, g, b, a));
 }
 
@@ -1403,6 +1417,48 @@ void APIENTRY pt_glGenerateMipmap(GLenum t) {
 	PT_CALL("glGenerateMipmap", pt_real_glGenerateMipmap(t));
 }
 
+// state the draws depend on: a change between two draws keeps a multi draw from merging them
+// (glad's names are macros: pasted with ## here, a nested macro would expand them first)
+#define PT_STATE_HOOK(name, params, args) \
+	static decltype(glad_##name) pt_real_##name; \
+	void APIENTRY pt_##name params { \
+		ptDrawStateChanged = true; \
+		PT_CALL(#name, pt_real_##name args); \
+	}
+PT_STATE_HOOK(glUseProgram, (GLuint p), (p))
+PT_STATE_HOOK(glBindTexture, (GLenum t, GLuint x), (t, x))
+PT_STATE_HOOK(glBlendFunc, (GLenum s, GLenum d), (s, d))
+PT_STATE_HOOK(glBlendFuncSeparate, (GLenum a, GLenum b, GLenum c, GLenum d), (a, b, c, d))
+PT_STATE_HOOK(glDepthFunc, (GLenum f), (f))
+PT_STATE_HOOK(glCullFace, (GLenum f), (f))
+PT_STATE_HOOK(glPolygonOffset, (GLfloat f, GLfloat u), (f, u))
+PT_STATE_HOOK(glMinSampleShading, (GLfloat v), (v))
+PT_STATE_HOOK(glTexParameteri, (GLenum t, GLenum n, GLint v), (t, n, v))
+PT_STATE_HOOK(glTexParameterf, (GLenum t, GLenum n, GLfloat v), (t, n, v))
+PT_STATE_HOOK(glUniform1f, (GLint l, GLfloat a), (l, a))
+PT_STATE_HOOK(glUniform1i, (GLint l, GLint a), (l, a))
+PT_STATE_HOOK(glUniform2f, (GLint l, GLfloat a, GLfloat b), (l, a, b))
+PT_STATE_HOOK(glUniform3f, (GLint l, GLfloat a, GLfloat b, GLfloat c), (l, a, b, c))
+PT_STATE_HOOK(glUniform4f, (GLint l, GLfloat a, GLfloat b, GLfloat c, GLfloat d), (l, a, b, c, d))
+PT_STATE_HOOK(glUniform4fv, (GLint l, GLsizei n, const GLfloat * v), (l, n, v))
+PT_STATE_HOOK(glUniformMatrix4fv, (GLint l, GLsizei n, GLboolean t, const GLfloat * v), (l, n, t, v))
+PT_STATE_HOOK(glVertexAttribI4ui, (GLuint i, GLuint a, GLuint b, GLuint c, GLuint d), (i, a, b, c, d))
+PT_STATE_HOOK(glVertexAttribPointer, (GLuint i, GLint s, GLenum t, GLboolean n, GLsizei st, const void * p),
+              (i, s, t, n, st, p))
+PT_STATE_HOOK(glBindVertexArray, (GLuint a), (a))
+PT_STATE_HOOK(glBindVertexBuffer, (GLuint i, GLuint b, GLintptr o, GLsizei s), (i, b, o, s))
+PT_STATE_HOOK(glBindBufferRange, (GLenum t, GLuint i, GLuint b, GLintptr o, GLsizeiptr s), (t, i, b, o, s))
+PT_STATE_HOOK(glBindBufferBase, (GLenum t, GLuint i, GLuint b), (t, i, b))
+#undef PT_STATE_HOOK
+
+PT_REAL(glBindBuffer);
+void APIENTRY pt_glBindBuffer(GLenum t, GLuint b) {
+	if(t == GL_ELEMENT_ARRAY_BUFFER) {
+		ptDrawStateChanged = true; // (the array buffer binding is not draw state with vertex attrib binding)
+	}
+	PT_CALL("glBindBuffer", pt_real_glBindBuffer(t, b));
+}
+
 // only ANGLE's counters around them (passtrace_angle): the draw and read buffer choices
 PT_REAL(glDrawBuffers);
 void APIENTRY pt_glDrawBuffers(GLsizei n, const GLenum * b) {
@@ -1507,6 +1563,30 @@ void PT_HookAll() {
 	PT_INSTALL(glTexStorage2D)
 	PT_INSTALL(glTexStorage3D)
 	PT_INSTALL(glGenerateMipmap)
+	PT_INSTALL(glUseProgram)
+	PT_INSTALL(glBindTexture)
+	PT_INSTALL(glBlendFunc)
+	PT_INSTALL(glBlendFuncSeparate)
+	PT_INSTALL(glDepthFunc)
+	PT_INSTALL(glCullFace)
+	PT_INSTALL(glPolygonOffset)
+	PT_INSTALL(glMinSampleShading)
+	PT_INSTALL(glTexParameteri)
+	PT_INSTALL(glTexParameterf)
+	PT_INSTALL(glUniform1f)
+	PT_INSTALL(glUniform1i)
+	PT_INSTALL(glUniform2f)
+	PT_INSTALL(glUniform3f)
+	PT_INSTALL(glUniform4f)
+	PT_INSTALL(glUniform4fv)
+	PT_INSTALL(glUniformMatrix4fv)
+	PT_INSTALL(glVertexAttribI4ui)
+	PT_INSTALL(glVertexAttribPointer)
+	PT_INSTALL(glBindVertexArray)
+	PT_INSTALL(glBindVertexBuffer)
+	PT_INSTALL(glBindBufferRange)
+	PT_INSTALL(glBindBufferBase)
+	PT_INSTALL(glBindBuffer)
 	if(ptAngleCalls) {
 		PT_INSTALL(glDrawBuffers)
 		PT_INSTALL(glReadBuffer)
@@ -1533,6 +1613,8 @@ void PT_ResetFrame() {
 	ptFramePasses = ptFrameLoads = ptFrameColorLoads = ptFrameDepthLoads = 0;
 	ptFrameLoadMB = ptFrameStoreMB = ptFrameCopyMB = 0;
 	ptFrameDraws = ptFrameMultiDraws = ptFrameMultiDrawParts = 0;
+	ptFrameSameStateDraws = 0;
+	ptDrawStateChanged = true;
 	ptFrameAnglePasses = 0;
 	for(int k = 0; k < PTU_NUM; k++) {
 		ptFrameUploads[k] = 0;
@@ -1564,8 +1646,9 @@ void PT_Report() {
 	                          "attachments' formats)", w.frames, w.minPasses, w.maxPasses, w.minLoads, w.maxLoads,
 	                          w.maxColorLoads, w.maxDepthLoads, w.loadMB / w.frames, w.storeMB / w.frames,
 	                          w.copyMB / w.frames);
-	line += format("; draw calls a frame %.1f (most %d), multi draws %.1f with %.1f draws in them", double(w.draws) / w.frames,
-	               w.maxDraws, double(w.multiDraws) / w.frames, double(w.multiDrawParts) / w.frames);
+	line += format("; draw calls a frame %.1f (most %d), %.1f right after a draw with the same state, multi draws %.1f "
+	               "with %.1f draws in them", double(w.draws) / w.frames, w.maxDraws, double(w.sameStateDraws) / w.frames,
+	               double(w.multiDraws) / w.frames, double(w.multiDrawParts) / w.frames);
 	if(ptAngle) {
 		line += " | ANGLE a frame (mean, highest):";
 		bool first = true;
@@ -1705,6 +1788,7 @@ void endFrame() {
 		w.maxDraws = std::max(w.maxDraws, ptFrameDraws);
 		w.multiDraws += ptFrameMultiDraws;
 		w.multiDrawParts += ptFrameMultiDrawParts;
+		w.sameStateDraws += ptFrameSameStateDraws;
 		for(int k = 0; k < PTU_NUM; k++) {
 			w.uploads[k] += ptFrameUploads[k];
 			w.uploadMB[k] += ptFrameUploadMB[k];

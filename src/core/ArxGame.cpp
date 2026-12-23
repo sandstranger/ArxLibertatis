@@ -161,6 +161,9 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "platform/Process.h"
 #include "platform/ProgramOptions.h"
 #include "platform/profiler/Profiler.h"
+#ifdef ANDROID
+#include "AngleShaderCache.h"
+#endif
 #include "platform/Time.h"
 #include "platform/Thread.h"
 
@@ -474,9 +477,16 @@ bool ArxGame::initWindow(RenderWindow * window) {
     m_MainWindow->setMinTextureUnits(3);
 #endif    
 #ifdef ANDROID
-	// Never multisample the window surface: the OpenGL ES renderer does 2x MSAA in its own
-	// framebuffer with GL_EXT_multisampled_render_to_texture, resolved in tile memory.
-	m_MainWindow->setMaxMSAALevel(1);
+	/*
+	 * MSAA on the native OpenGL ES drivers: the window surface itself is multisampled (EGL_SAMPLES, 2x or the
+	 * driver's next count: Mali's 4x), the samples stay in tile memory and are resolved as the tiles are written.
+	 * No render target, no copy pass (the renderer's own MSAA framebuffer cost a full-screen store, read and
+	 * write more every frame). Under ANGLE the window stays single-sampled: a multisampled window with Swappy's
+	 * fence before the swap stores and resolves every sample in a pass of its own (Mali), so the renderer keeps
+	 * its MSAA framebuffer and one copy into the window there. Switched in the menu later: the window keeps what
+	 * it was made with until the next start (on: the renderer's framebuffer meanwhile).
+	 */
+	m_MainWindow->setMaxMSAALevel((config.video.antialiasing && !angle_enabled()) ? 2 : 1);
 #else
 	m_MainWindow->setMaxMSAALevel(config.video.antialiasing ? 8 : 1);
 #endif
