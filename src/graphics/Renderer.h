@@ -54,19 +54,23 @@ struct GPULight {
 	float fallEnd = 0.f;
 	float fallDiffMul = 0.f;
 	
-	//! Light color on the 0-255 scale with the intensity already applied
+	//! Light color on the 0-255 scale (rgb255)
 	Color3f color = Color3f::black;
+	//! intensity * GLOBAL_LIGHT_FACTOR, applied as the CPU does (to the cosine, before the color)
+	float intensity = 0.f;
 	
 };
 
 /*!
- * Parameters of one dynamic lighting evaluation on the GPU, per vertex:
+ * Parameters of one dynamic lighting evaluation on the GPU, per vertex, in the order and with
+ * the distance of ApplyLight() / ApplyTileLights():
  *
  *   c = ambient + vertexColorWeight * vertexColor * 255
- *       + sum(light.color * max(dot(normal, toLight), 0) * attenuation * diffuse)
+ *   for each light with cos = dot(normal, normalize(light.pos - position)) > 0, d = fdist():
+ *       cos *= intensity                                     if d <= fallStart
+ *       cos *= (fallEnd - d) * fallDiffMul * intensity       otherwise (0 if not positive)
+ *       c += light.color * (cos * diffuse)
  *   color = floor(clamp(c * factor + term, 0, 255)) / 255, alpha 1
- *
- * with attenuation 1 up to fallStart and max((fallEnd - d) * fallDiffMul, 0) beyond.
  */
 struct GPULightSet {
 	
@@ -76,6 +80,9 @@ struct GPULightSet {
 	float diffuse = 1.f;
 	Color3f factor = Color3f::white;
 	Color3f term = Color3f::black;
+	//! The background: each vertex adds only the lights its polygon's tile lists, as ApplyTileLights() does
+	//! (closer than fallEnd + 60 to the tile center horizontally, the center from SMY_VERTEX::tile)
+	bool tileLights = false;
 	
 };
 

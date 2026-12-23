@@ -331,6 +331,7 @@ private:
 		GLint uniformFogParams = -1;
 		GLint uniformFogColor = -1;
 		GLint uniformAlphaThreshold = -1;
+		GLint uniformCutoutNeutral = -1;
 		GLint uniformInvGamma = -1;
 		GLint uniformGammaInverted = -1;
 		GLint uniformStageA[3] = { -1, -1, -1 };
@@ -342,6 +343,7 @@ private:
 		float fogParams[2] = { 0.f, 0.f };
 		float fogColor[3] = { 0.f, 0.f, 0.f };
 		float alphaThreshold = 0.f;
+		float cutoutNeutral = 0.f;
 		float invGamma = 0.f;
 		float gammaInverted = 0.f;
 		float stageA[3][4] = {};
@@ -355,7 +357,8 @@ private:
 		GLESProgramFog = 1 << 1,
 		GLESProgramGamma = 1 << 2,
 		GLESProgramLighting = 1 << 3, // OpenGL ES 3.2 feature level only
-		GLESProgramStageBucketShift = 4,
+		GLESProgramCutoutSelect = 1 << 4, // the alpha cutout without discard (see flushState())
+		GLESProgramStageBucketShift = 5,
 		// 0, 1 or 3 texture stages; 3 and 4: one stage with the combiner of nearly every draw compiled in (color
 		// modulated, alpha the texture's; both modulated) instead of the general one and its coefficients
 		GLESProgramStageBucketCount = 5,
@@ -454,6 +457,8 @@ private:
 	float m_glesFogStart = 0.f;
 	float m_glesFogEnd = 1.f;
 	bool m_glesAlphaCutout = false;
+	bool m_glesCutoutSelect = false;   //!< the cutout as a select of the blend's neutral color, no discard
+	float m_glesCutoutNeutral = 0.f;   //!< that color (all channels): one the blend leaves the framebuffer with
 	float m_glesAlphaThreshold = 0.5f;
 	
 	// Transforms for prepareGLESProgram(), only recomputed when their inputs change
@@ -473,8 +478,8 @@ private:
 	//! std140 layout of ArxLight
 	struct GLESLight {
 		float position[4]; //!< xyz: position, w: fall start
-		float color[4];    //!< rgb: color (0-255, intensity applied), w: fall end
-		float falloff[4];  //!< x: 1 / (fall end - fall start)
+		float color[4];    //!< rgb: color (0-255), w: fall end
+		float falloff[4];  //!< x: 1 / (fall end - fall start), y: intensity * GLOBAL_LIGHT_FACTOR
 	};
 	
 	//! std140 layout of ArxLightSet
@@ -482,6 +487,7 @@ private:
 		float ambient[4];  //!< rgb: ambient (0-255), w: weight of the vertex color
 		float factor[4];   //!< rgb: color factor, w: diffuse factor
 		float term[4];     //!< rgb: added color (0-255), w: number of lights
+		float options[4];  //!< x: 1 for the tile light lists of the background (GPULightSet::tileLights)
 		u32 lights[8];     //!< indices into ArxLights, 8 bits each
 	};
 	

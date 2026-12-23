@@ -667,9 +667,9 @@ void ApplyTileLights(EERIEPOLY * ep, Vec2s index) {
 /*
  * Lighting on the GPU (see docs/gles3-gpu-lighting.md)
  *
- * The GPU gets the values ApplyLight() and ApplyTileLights() use, with the light
- * intensity and GLOBAL_LIGHT_FACTOR premultiplied into the color. The attenuation
- * branches, the cosine test and the integer truncation are kept in the shader.
+ * The GPU gets the values ApplyLight() and ApplyTileLights() use: the light color, its
+ * intensity times GLOBAL_LIGHT_FACTOR, the attenuation; the shader evaluates them in the
+ * same order, with the same approximate distance (fdist()) and integer truncation.
  */
 
 static GPULight toGPULight(const void * key, const Vec3f & pos, float fallstart, float fallend,
@@ -680,7 +680,8 @@ static GPULight toGPULight(const void * key, const Vec3f & pos, float fallstart,
 	light.fallStart = fallstart;
 	light.fallEnd = fallend;
 	light.fallDiffMul = falldiffmul;
-	light.color = rgb255 * (intensity * GLOBAL_LIGHT_FACTOR);
+	light.color = rgb255;
+	light.intensity = intensity * GLOBAL_LIGHT_FACTOR;
 	return light;
 }
 
@@ -764,6 +765,7 @@ u32 AddGPUTileLightSet(const std::vector<GPULight> & lights) {
 	set.diffuse = 0.5f;
 	set.factor = Color3f::white;
 	set.term = Color3f::black;
+	set.tileLights = true;
 	
 	return GRenderer->addGPULightSet(set, lights.data(), lights.size());
 }

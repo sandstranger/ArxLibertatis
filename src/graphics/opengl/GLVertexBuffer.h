@@ -65,7 +65,8 @@ enum GLESVertexAttribute : GLuint {
 	GLESAttributeNormal = 5,         //!< Lighting programs only
 	GLESAttributeWorldPosition = 6,  //!< Lighting programs only
 	GLESAttributeLightSet = 7,       //!< Lighting programs only (integer)
-	GLESAttributeCount = 8           //!< OpenGL ES 2.0 guarantees 8 vertex attributes
+	GLESAttributeTile = 8,           //!< Lighting programs only: SMY_VERTEX::tile
+	GLESAttributeCount = 9           //!< OpenGL ES 3.0 guarantees 16 vertex attributes
 };
 
 inline constexpr u32 glesAttributeBit(GLESVertexAttribute attribute) {
@@ -152,6 +153,7 @@ inline void setVertexArray(OpenGLRenderer * renderer, const SMY_VERTEX * vertice
 	}
 	const u32 lighting = renderer->hasGLESLighting()
 	                     ? glesAttributeBit(GLESAttributeNormal) | glesAttributeBit(GLESAttributeWorldPosition)
+	                       | glesAttributeBit(GLESAttributeTile)
 	                     : 0;
 	if(!switchVertexArray(GL_SMY_VERTEX, ref, 1, vertices, lighting)) {
 		return;
@@ -173,6 +175,8 @@ inline void setVertexArray(OpenGLRenderer * renderer, const SMY_VERTEX * vertice
 		                      vertexAttributeOffset(vertices, offsetof(SMY_VERTEX, n)));
 		glVertexAttribPointer(GLESAttributeWorldPosition, 3, GL_FLOAT, GL_FALSE, sizeof(*vertices),
 		                      vertexAttributeOffset(vertices, offsetof(SMY_VERTEX, p)));
+		glVertexAttribPointer(GLESAttributeTile, 2, GL_FLOAT, GL_FALSE, sizeof(*vertices),
+		                      vertexAttributeOffset(vertices, offsetof(SMY_VERTEX, tile)));
 	}
 #else
 	glVertexPointer(3, GL_FLOAT, sizeof(*vertices), vertexAttributeOffset(vertices, offsetof(SMY_VERTEX, p)));

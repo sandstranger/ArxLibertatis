@@ -102,7 +102,9 @@ struct SMY_VERTEX {
 	Vec2f uv = Vec2f(0.f);
 	//! Vertex normal, for dynamic lights added by the GPU (see Renderer::setGPULightSet())
 	Vec3f n = Vec3f(0.f);
-	
+	//! XZ center of the polygon's background tile: the GPU adds the lights of that tile's list only
+	Vec2f tile = Vec2f(0.f);
+		
 	constexpr SMY_VERTEX() arx_noexcept_default
 	
 };

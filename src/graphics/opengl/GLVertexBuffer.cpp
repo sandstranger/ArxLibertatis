@@ -123,6 +123,7 @@ bool createGLESVertexLayout(int type) {
 			formatGLESAttribute(GLESAttributeTexCoord0, 2, GL_FLOAT, GL_FALSE, offsetof(SMY_VERTEX, uv), 0);
 			formatGLESAttribute(GLESAttributeNormal, 3, GL_FLOAT, GL_FALSE, offsetof(SMY_VERTEX, n), 0);
 			formatGLESAttribute(GLESAttributeWorldPosition, 3, GL_FLOAT, GL_FALSE, offsetof(SMY_VERTEX, p), 0);
+			formatGLESAttribute(GLESAttributeTile, 2, GL_FLOAT, GL_FALSE, offsetof(SMY_VERTEX, tile), 0);
 			break;
 		}
 		case GL_SMY_VERTEX3: {

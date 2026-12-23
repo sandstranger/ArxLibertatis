@@ -74,11 +74,16 @@ The vertex shader evaluates one generic form of both equations (`arxLighting()` 
 `OpenGLRenderer.cpp`):
 
     c = set.ambient + set.vertexColorWeight * vertexColor * 255
-    c += sum over set lights: lightColor * cos * a'(d) * set.diffuse
+    c += sum over set lights: rgb255 * (cos * a(d) * set.diffuse)
     color = floor(clamp(c * set.factor + set.term, 0, 255)) / 255, alpha 1
 
-with `lightColor = rgb255 * intensity * GLOBAL_LIGHT_FACTOR` and `a'` the attenuation above
-without the intensity factor. `floor()` reproduces the integer truncation of the CPU code.
+in the order of the CPU code: the cosine (`dot(normal, v * (1 / sqrt(|v|^2)))` like
+`glm::normalize()`) times `intensity * GLOBAL_LIGHT_FACTOR` (a light parameter of its own), or
+times `(fallend - d) * falldiffmul` and then that, then times the diffuse factor, then the color.
+`d` is `fdist()`: `ffsqrt()`, the bit approximation of the square root the game always lit with
+(it overestimates by up to 6 %; an exact distance made every lit surface brighter, by about 3 %
+on the background and 8 % on models in the comparison with the desktop renderer). `floor()`
+reproduces the integer truncation of the CPU code.
 
 * Background: `vertexColorWeight = 1` (the vertex buffer keeps the static colors), `ambient = 0`,
   `diffuse = 0.5`, `factor = 1`, `term = 0`. The lights are the culled dynamic lights whose
@@ -106,16 +111,15 @@ attribute, model triangles carry it per vertex because one batch mixes many mode
 * Models rendered outside of `ARX_SCENE_Render()` (book, necklace, spell effects): their
   batches can be drawn after the light sets were reset.
 
-### Known difference
+### Tile light lists
 
 The CPU background path only adds the lights listed for a polygon's tile (`fallend + 60`
-around the tile center, horizontally). The GPU adds every light that can reach the room, so a
-vertex near a tile corner that is inside `fallend` of a light whose list radius ends just short
-of the tile center receives the small remaining contribution instead of nothing. This is the
-value the attenuation formula defines (it removes a seam at tile borders). For vertices inside
-their 100x100 tile it only happens within ~11 units of `fallend`, where the attenuation is
-close to 0.
+around the tile center, horizontally). The room's light set holds every light that can reach the
+room; each room vertex carries its polygon's tile center (`SMY_VERTEX::tile`) and the shader skips
+the lights the tile does not list (`GPULightSet::tileLights`), with the same test. Without it a
+vertex near a tile corner got the small remaining contribution of a light just outside the list:
++1 on the walls at the edge of a light's reach.
 
-Rounding: the GPU multiplies the same values in a slightly different order (the intensity is
-premultiplied into the light color) and uses `inversesqrt`, so a channel can differ by one
-step of 255 where the CPU result lies exactly on an integer boundary.
+Rounding: the GPU evaluates the same operations in the same order, but its square root and
+division need not be correctly rounded and it may fuse multiplies and adds, so a channel can
+differ by one step of 255 where the CPU result lies exactly on an integer boundary.

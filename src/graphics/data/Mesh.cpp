@@ -1144,12 +1144,16 @@ void ComputePortalVertexBuffer() {
 					continue;
 				}
 				
+				// ApplyTileLights(): the lights of this tile's list (ComputeTileLights()), on the GPU as well
+				const Vec2f tileCenter = g_tiles->get(epd.tile).center();
+				
 				vertex->p.x = poly.v[0].p.x;
 				vertex->p.y = poly.v[0].p.y;
 				vertex->p.z = poly.v[0].p.z;
 				vertex->color = poly.v[0].color;
 				vertex->uv = poly.v[0].uv + texture->hd;
 				vertex->n = poly.nrml[0];
+				vertex->tile = tileCenter;
 				room->bbox.add(vertex->p);
 				vertex++;
 				poly.uslInd[0] = index++;
@@ -1160,6 +1164,7 @@ void ComputePortalVertexBuffer() {
 				vertex->color = poly.v[1].color;
 				vertex->uv = poly.v[1].uv + texture->hd;
 				vertex->n = poly.nrml[1];
+				vertex->tile = tileCenter;
 				room->bbox.add(vertex->p);
 				vertex++;
 				poly.uslInd[1] = index++;
@@ -1170,6 +1175,7 @@ void ComputePortalVertexBuffer() {
 				vertex->color = poly.v[2].color;
 				vertex->uv = poly.v[2].uv + texture->hd;
 				vertex->n = poly.nrml[2];
+				vertex->tile = tileCenter;
 				room->bbox.add(vertex->p);
 				vertex++;
 				poly.uslInd[2] = index++;
@@ -1181,6 +1187,7 @@ void ComputePortalVertexBuffer() {
 					vertex->color = poly.v[3].color;
 					vertex->uv = poly.v[3].uv + texture->hd;
 					vertex->n = poly.nrml[3];
+					vertex->tile = tileCenter;
 					room->bbox.add(vertex->p);
 					vertex++;
 					poly.uslInd[3] = index++;

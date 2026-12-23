@@ -494,7 +494,7 @@ void OpenGLRenderer::initialize() {
 			const size_t blockSize = size_t(std::max(maxBlockSize, GLint(0)));
 			m_glesMaxLights = std::min(glesMaxLights, blockSize / sizeof(GLESLight));
 			m_glesMaxLightSets = std::min(glesMaxLightSets, blockSize / sizeof(GLESLightSet));
-			// OpenGL ES 3.0 guarantees 16 KiB blocks: 256 lights and 204 light sets
+			// OpenGL ES 3.0 guarantees 16 KiB blocks: 256 lights and 170 light sets
 			m_glesLightingSupported = maxVertexBlocks >= 2 && maxBindings >= 2
 			                          && maxAttributes >= GLint(GLESAttributeCount)
 			                          && maxVertexUniformVectors >= 16
@@ -1737,15 +1737,35 @@ void OpenGLRenderer::flushState() {
 	 *  - blended cutouts (threshold 0): needed when depth is written, or when the blend adds
 	 *    the color whatever its alpha; SrcAlpha with One or InvSrcAlpha and no depth write leave
 	 *    the framebuffer as it was for alpha 0 - no discard.
+	 *  - other blended cutouts that write no depth: when the blend has a source color that leaves
+	 *    the framebuffer as it is - 0 if the destination factor is One, InvSrcAlpha or InvSrcColor
+	 *    (the source term is 0, the destination's 1), 1 for the multiplying Zero with SrcColor or
+	 *    SrcAlpha and DstColor with Zero - the shader puts that color out where it would have
+	 *    discarded (ARX_CUTOUT_SELECT, at its very end: fog and gamma keep alpha): every channel of
+	 *    every sample comes out as the discard left it, and the program has no discard.
+	 * alpha-to-coverage needs a multisampled target: the MSAA framebuffer, or the window.
 	 */
 	bool cutoutDiscard = m_state.getAlphaCutout();
-	if(cutoutDiscard && alphaToCoverage && m_glesMSAAFramebuffer) {
+	bool cutoutSelect = false;
+	if(cutoutDiscard && alphaToCoverage && (m_glesMSAAFramebuffer || m_glesWindowSamples > 1)) {
 		cutoutDiscard = false;
 	} else if(cutoutDiscard && m_glesAlphaThreshold == 0.f && !m_state.getDepthWrite()
 	          && srcFactor == BlendSrcAlpha && (dstFactor == BlendOne || dstFactor == BlendInvSrcAlpha)) {
 		cutoutDiscard = false;
+	} else if(cutoutDiscard && !m_state.getDepthWrite()) {
+		if(dstFactor == BlendOne || dstFactor == BlendInvSrcAlpha || dstFactor == BlendInvSrcColor) {
+			cutoutDiscard = false;
+			cutoutSelect = true;
+			m_glesCutoutNeutral = 0.f;
+		} else if((srcFactor == BlendZero && (dstFactor == BlendSrcColor || dstFactor == BlendSrcAlpha))
+		          || (srcFactor == BlendDstColor && dstFactor == BlendZero)) {
+			cutoutDiscard = false;
+			cutoutSelect = true;
+			m_glesCutoutNeutral = 1.f;
+		}
 	}
 	m_glesAlphaCutout = cutoutDiscard;
+	m_glesCutoutSelect = cutoutSelect;
 	// GL_TEXTURE0 is always the active unit outside of GLTextureStage::apply().
 	for(size_t i = 0; i < m_TextureStages.size() && i <= maxTextureStage; ++i) {
 		GetTextureStage(i)->apply();
@@ -2147,6 +2167,7 @@ GLuint buildGLESProgram(const std::string & vertexSource, const std::string & fr
 	glBindAttribLocation(program, GLESAttributeNormal, "aNormal");
 	glBindAttribLocation(program, GLESAttributeWorldPosition, "aWorldPosition");
 	glBindAttribLocation(program, GLESAttributeLightSet, "aLightSet");
+	glBindAttribLocation(program, GLESAttributeTile, "aTile");
 	if(cache) {
 		glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
 	}
@@ -2187,8 +2208,8 @@ const char * const glesShaderPrefix =
 	"#define ARX_FRAG_COLOR arxFragColor\n";
 
 /*
- * Variants: ARX_STAGES (0, 1 or 3 texture stages), ARX_ALPHA_CUTOUT, ARX_FOG, ARX_GAMMA and
- * ARX_LIGHTING.
+ * Variants: ARX_STAGES (0, 1 or 3 texture stages), ARX_ALPHA_CUTOUT (discard) or ARX_CUTOUT_SELECT
+ * (the same test, the blend's neutral color put out instead), ARX_FOG, ARX_GAMMA and ARX_LIGHTING.
  * Nothing in the shaders branches on uniforms, values that only depend on uniforms
  * (MVP matrix, fog plane and scale, texture combiner coefficients) come from the CPU.
  * Linear fog is evaluated per vertex: the fog factor is affine in the vertex position,
@@ -2223,15 +2244,17 @@ ARX_VARYING_OUT mediump float vFog;
 ARX_VS_IN highp vec3 aNormal;
 ARX_VS_IN highp vec3 aWorldPosition;
 ARX_VS_IN highp uint aLightSet;
+ARX_VS_IN highp vec2 aTile;
 struct ArxLight {
     highp vec4 position; // xyz: position, w: fall start
-    highp vec4 color;    // rgb: color (0-255, intensity applied), w: fall end
-    highp vec4 falloff;  // x: 1 / (fall end - fall start)
+    highp vec4 color;    // rgb: color (0-255), w: fall end
+    highp vec4 falloff;  // x: 1 / (fall end - fall start), y: intensity * GLOBAL_LIGHT_FACTOR
 };
 struct ArxLightSet {
     highp vec4 ambient;    // rgb: ambient (0-255), w: weight of the vertex color
     highp vec4 factor;     // rgb: color factor, w: diffuse factor
     highp vec4 term;       // rgb: added color (0-255), w: number of lights
+    highp vec4 options;    // x: 1 for the background's tile light lists
     highp uvec4 lights[2]; // indices into uLights, 8 bits each
 };
 layout(std140) uniform ArxLights {
@@ -2240,6 +2263,13 @@ layout(std140) uniform ArxLights {
 layout(std140) uniform ArxLightSets {
     ArxLightSet uLightSets[ARX_MAX_LIGHT_SETS];
 };
+// The distance of the CPU lighting: fdist() is ffsqrt(), a bit approximation of the square root that
+// overestimates by up to 6 %. The game was always lit with it (ApplyLight(), ApplyTileLights(), the
+// desktop renderer): with an exact distance the lights reached farther and every lit surface came out
+// brighter. The same unsigned arithmetic, wrapping below 1.0 as the CPU's does.
+highp float arxFfsqrt(highp float f) {
+    return uintBitsToFloat(((floatBitsToUint(f) - 0x3f800000u) >> 1u) + 0x3f800000u);
+}
 mediump vec4 arxLighting() {
     // Every index and the loop are bounded by constants: whatever a vertex reads (a light set
     // past the ones uploaded for this scene holds whatever the fresh buffer memory held), the
@@ -2260,16 +2290,31 @@ mediump vec4 arxLighting() {
         highp uint word = uLightSets[set].lights[i >> 4][(i >> 2) & 3];
         int light = min(int((word >> uint((i & 3) * 8)) & 255u), ARX_MAX_LIGHTS - 1);
         highp vec4 position = uLights[light].position;
+        if(uLightSets[set].options.x > 0.5) {
+            // The background: only the lights of the polygon's tile list, ComputeTileLights()'s
+            // closerThan(tile center, light xz, fallend + 60)
+            highp vec2 fromTile = aTile - position.xz;
+            highp float listRadius = uLights[light].color.w + 60.0;
+            if(!(dot(fromTile, fromTile) < listRadius * listRadius)) {
+                continue;
+            }
+        }
         highp vec3 toLight = position.xyz - aWorldPosition;
         highp float distance2 = dot(toLight, toLight);
-        highp float invDistance = inversesqrt(max(distance2, 1e-20));
-        highp float cosangle = dot(aNormal, toLight) * invDistance;
+        // ApplyLight(): glm::normalize() (1 / sqrt), the cosine scaled step by step, then the color
+        highp float cosangle = dot(aNormal, toLight * (1.0 / sqrt(max(distance2, 1e-20))));
         if(cosangle > 0.0) {
             highp vec4 lightColor = uLights[light].color;
-            highp float lightDistance = distance2 * invDistance;
-            highp float attenuation = (lightDistance <= position.w) ? 1.0
-                                      : max((lightColor.w - lightDistance) * uLights[light].falloff.x, 0.0);
-            color += lightColor.rgb * (cosangle * attenuation * factor.w);
+            highp vec4 falloff = uLights[light].falloff;
+            highp float lightDistance = arxFfsqrt(distance2);
+            if(lightDistance <= position.w) {
+                cosangle *= falloff.y;
+            } else {
+                highp float p = (lightColor.w - lightDistance) * falloff.x;
+                cosangle = (p <= 0.0) ? 0.0 : cosangle * (p * falloff.y);
+            }
+            cosangle *= factor.w;
+            color += lightColor.rgb * cosangle;
         }
     }
     // Like the integer conversion and clipByte255() on the CPU
@@ -2340,8 +2385,11 @@ uniform float uLodBias2;
 ARX_VARYING_IN ARX_HIGHP vec2 vTexCoord1;
 ARX_VARYING_IN ARX_HIGHP vec2 vTexCoord2;
 #endif
-#ifdef ARX_ALPHA_CUTOUT
+#if defined(ARX_ALPHA_CUTOUT) || defined(ARX_CUTOUT_SELECT)
 uniform float uAlphaThreshold;
+#endif
+#ifdef ARX_CUTOUT_SELECT
+uniform float uCutoutNeutral;
 #endif
 #ifdef ARX_FOG
 uniform vec3 uFogColor;
@@ -2382,6 +2430,10 @@ void main() {
     vec3 gammaIn = mix(color.rgb, vec3(1.0) - color.rgb, uGammaInverted);
     vec3 gammaOut = pow(gammaIn, vec3(uInvGamma));
     color.rgb = mix(gammaOut, vec3(1.0) - gammaOut, uGammaInverted);
+#endif
+#ifdef ARX_CUTOUT_SELECT
+    // The alpha cutout without discard: the color this draw's blend leaves the framebuffer with
+    color = (color.a <= uAlphaThreshold) ? vec4(uCutoutNeutral) : color;
 #endif
     ARX_FRAG_COLOR = color;
 }
@@ -2618,6 +2670,9 @@ std::string OpenGLRenderer::glesProgramDefines(size_t variant) const {
 	if(variant & GLESProgramAlphaCutout) {
 		defines += "#define ARX_ALPHA_CUTOUT 1\n";
 	}
+	if(variant & GLESProgramCutoutSelect) {
+		defines += "#define ARX_CUTOUT_SELECT 1\n";
+	}
 	if(variant & GLESProgramFog) {
 		defines += "#define ARX_FOG 1\n";
 	}
@@ -2681,6 +2736,7 @@ bool OpenGLRenderer::buildGLESProgramVariant(size_t variant) {
 	program.uniformFogParams = glGetUniformLocation(id, "uFogParams");
 	program.uniformFogColor = glGetUniformLocation(id, "uFogColor");
 	program.uniformAlphaThreshold = glGetUniformLocation(id, "uAlphaThreshold");
+	program.uniformCutoutNeutral = glGetUniformLocation(id, "uCutoutNeutral");
 	program.uniformInvGamma = glGetUniformLocation(id, "uInvGamma");
 	program.uniformGammaInverted = glGetUniformLocation(id, "uGammaInverted");
 
@@ -2891,6 +2947,8 @@ void OpenGLRenderer::prepareGLESProgram(bool transformed, bool lit) {
 	size_t variant = bucket << GLESProgramStageBucketShift;
 	if(m_glesAlphaCutout) {
 		variant |= GLESProgramAlphaCutout;
+	} else if(m_glesCutoutSelect) {
+		variant |= GLESProgramCutoutSelect;
 	}
 	if(m_state.getFog()) {
 		variant |= GLESProgramFog;
@@ -2994,6 +3052,12 @@ void OpenGLRenderer::prepareGLESProgram(bool transformed, bool lit) {
 		program.alphaThreshold = m_glesAlphaThreshold;
 	}
 
+	if(program.uniformCutoutNeutral >= 0
+	   && (!cacheValid || program.cutoutNeutral != m_glesCutoutNeutral)) {
+		glUniform1f(program.uniformCutoutNeutral, m_glesCutoutNeutral);
+		program.cutoutNeutral = m_glesCutoutNeutral;
+	}
+
 	if(program.uniformInvGamma >= 0) {
 		const float invGamma = 1.f / m_glesGamma;
 		if(!cacheValid || program.invGamma != invGamma) {
@@ -3078,7 +3142,7 @@ bool OpenGLRenderer::setupGLESLightingProgram(GLuint program) {
 bool OpenGLRenderer::createGLESLightingBuffers() {
 
 	static_assert(sizeof(GLESLight) == 3 * 16, "ArxLight std140 layout");
-	static_assert(sizeof(GLESLightSet) == 5 * 16, "ArxLightSet std140 layout");
+	static_assert(sizeof(GLESLightSet) == 6 * 16, "ArxLightSet std140 layout");
 	static_assert(sizeof(TexturedVertexLighting) == 28, "unexpected TexturedVertexLighting padding");
 
 	m_glesLightBufferSize = std::max(m_glesLightBufferSize, m_glesMaxLights * sizeof(GLESLight));
@@ -3180,7 +3244,7 @@ u32 OpenGLRenderer::addGPULightSet(const GPULightSet & set, const GPULight * lig
 		data.color[2] = light.color.b;
 		data.color[3] = light.fallEnd;
 		data.falloff[0] = light.fallDiffMul;
-		data.falloff[1] = 0.f;
+		data.falloff[1] = light.intensity;
 		data.falloff[2] = 0.f;
 		data.falloff[3] = 0.f;
 
@@ -3216,6 +3280,7 @@ u32 OpenGLRenderer::addGPULightSet(const GPULightSet & set, const GPULight * lig
 	data.term[1] = set.term.g;
 	data.term[2] = set.term.b;
 	data.term[3] = float(count);
+	data.options[0] = set.tileLights ? 1.f : 0.f;
 
 	for(size_t i = 0; i < count; i++) {
 		u32 index = indices[i];
