@@ -89,6 +89,7 @@ struct ptAttachment_t {
 
 struct ptFrameBuffer_t {
 	ptAttachment_t att[PT_NUM_ATT];
+	bool stencil = true; //!< the depth attachment has stencil too: a clear of depth alone leaves it to load
 };
 
 struct ptPass_t {
@@ -173,8 +174,9 @@ int PT_RenderbufferSamples(GLuint name) {
 }
 
 // the bytes a pixel of what is attached at k of the framebuffer bound to target: its components' bits rounded up
-// to a power of two, times the samples of a renderbuffer stored with them; 0 nothing attached
-int PT_AttachmentBytes(GLenum target, int k) {
+// to a power of two, times the samples of a renderbuffer stored with them; 0 nothing attached. stencil: the
+// depth attachment point has stencil too
+int PT_AttachmentBytes(GLenum target, int k, bool * stencil = nullptr) {
 	if(!glad_glGetFramebufferAttachmentParameteriv) {
 		return 4;
 	}
@@ -185,6 +187,9 @@ int PT_AttachmentBytes(GLenum target, int k) {
 	if(k == PT_DS) {
 		glad_glGetFramebufferAttachmentParameteriv(target, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
 		                                           &stencilType);
+		if(stencil) {
+			*stencil = stencilType != GL_NONE;
+		}
 		if(type == GL_NONE) {
 			type = stencilType;
 			point = GL_STENCIL_ATTACHMENT;
@@ -337,7 +342,7 @@ ptFrameBuffer_t & PT_Lookup(GLuint fb) {
 	} else if(fb == ptDrawFB && glad_glGetFramebufferAttachmentParameteriv) {
 		// made before the tracer started: what is attached, asked once (it is bound now)
 		for(int i = 0; i < PT_NUM_ATT; i++) {
-			const int bytes = PT_AttachmentBytes(GL_DRAW_FRAMEBUFFER, i);
+			const int bytes = PT_AttachmentBytes(GL_DRAW_FRAMEBUFFER, i, i == PT_DS ? &entry.stencil : nullptr);
 			entry.att[i].present = bytes > 0;
 			if(bytes > 0) {
 				entry.att[i].bytes = bytes;
@@ -480,8 +485,12 @@ void PT_AttachBytes(GLenum target, GLenum attachment) {
 	if(k < 0 || k >= PT_NUM_ATT || (!depth && k >= PT_DS)) {
 		return;
 	}
-	const int bytes = PT_AttachmentBytes(target == GL_FRAMEBUFFER ? GL_DRAW_FRAMEBUFFER : target, k);
+	bool stencil = false;
+	const int bytes = PT_AttachmentBytes(target == GL_FRAMEBUFFER ? GL_DRAW_FRAMEBUFFER : target, k, &stencil);
 	ptFrameBuffer_t & fb = PT_Lookup(id);
+	if(depth) {
+		fb.stencil = stencil;
+	}
 	fb.att[k].present = bytes > 0;
 	if(bytes > 0) {
 		fb.att[k].bytes = bytes;
@@ -880,8 +889,9 @@ void APIENTRY pt_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 	PT_CALL("glColorMask", pt_real_glColorMask(r, g, b, a));
 }
 
-// a clear of whole attachments before any draw of the pass: they are not loaded
-void PT_Clear(bool color, bool depthStencil) {
+// a clear of whole attachments before any draw of the pass: they are not loaded (depth: with the stencil, if the
+// attachment has it)
+void PT_Clear(bool color, bool depth, bool stencil) {
 	if(!PT_Ours()) {
 		return;
 	}
@@ -890,7 +900,7 @@ void PT_Clear(bool color, bool depthStencil) {
 		if(color && ptColorMask) {
 			ptPass.load[PT_C0] = ptPass.load[PT_C1] = ptPass.load[PT_C2] = false;
 		}
-		if(depthStencil && ptDepthMask) {
+		if(depth && ptDepthMask && (stencil || !PT_Lookup(ptDrawFB).stencil)) {
 			ptPass.load[PT_DS] = false;
 		}
 	}
@@ -899,9 +909,7 @@ void PT_Clear(bool color, bool depthStencil) {
 
 PT_REAL(glClear);
 void APIENTRY pt_glClear(GLbitfield mask) {
-	// depth and stencil: the whole attachment
-	PT_Clear((mask & GL_COLOR_BUFFER_BIT) != 0,
-	         (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) == (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT));
+	PT_Clear((mask & GL_COLOR_BUFFER_BIT) != 0, (mask & GL_DEPTH_BUFFER_BIT) != 0, (mask & GL_STENCIL_BUFFER_BIT) != 0);
 	PT_CALL("glClear", pt_real_glClear(mask));
 }
 
@@ -919,7 +927,7 @@ void APIENTRY pt_glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat 
 
 PT_REAL(glClearBufferfi);
 void APIENTRY pt_glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {
-	PT_Clear(false, buffer == GL_DEPTH_STENCIL);
+	PT_Clear(false, buffer == GL_DEPTH_STENCIL, buffer == GL_DEPTH_STENCIL);
 	PT_CALL("glClearBufferfi", pt_real_glClearBufferfi(buffer, drawbuffer, depth, stencil));
 }
 

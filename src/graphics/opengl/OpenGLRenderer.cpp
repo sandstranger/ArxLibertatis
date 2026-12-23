@@ -946,6 +946,11 @@ void OpenGLRenderer::Clear(BufferFlags bufferFlags, Color clearColor, float clea
 		if(nrects == 0) {
 			// A full clear before the first draw becomes the load operation of the
 			// render pass: tile memory is initialized, nothing is read from memory.
+			// The depth of the frame before is dead (invalidated at its end): a color clear clears
+			// it too, or a frame with no draw after (the renderer's first, loading screens) loads it.
+			if((bufferFlags & ColorBuffer) && !(m_glesPassCleared & GL_DEPTH_BUFFER_BIT)) {
+				bufferFlags |= DepthBuffer;
+			}
 			if(bufferFlags & ColorBuffer) {
 				m_glesPassCleared |= GL_COLOR_BUFFER_BIT;
 			}
