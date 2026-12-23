@@ -87,10 +87,6 @@ SDL2Window * SDL2Window::s_mainWindow = nullptr;
 typedef void (*forceLandScapeActivityOrientationDelegate)();
 // Set by the launcher through JNA (on the java side's thread), used on the game's
 static std::atomic<forceLandScapeActivityOrientationDelegate> activityOrientationChangerInstance(nullptr);
-static std::atomic<bool> s_requestedGLES2_0(false);
-// What the renderer uses: the launcher's choice (s_requestedGLES2_0) as the window is made, or the fallback when an
-// OpenGL ES 3.2 context is not available; the game's thread only
-bool g_useGLES2_0 = false;
 #endif
 
 SDL2Window::SDL2Window()
@@ -153,9 +149,10 @@ void registerForceLandscapeActivityOrientationCallback(
         forceLandScapeActivityOrientationDelegate instance) {
     activityOrientationChangerInstance = instance;
 }
+// The launcher registers it for every engine (EngineInfo): Arx renders with OpenGL ES 3.2 only, whatever it says
 __attribute__((used)) __attribute__((visibility("default")))
 void setUseGLES2_0State(const int useGLES2_0) {   // (an int: JNA passes a java 'boolean' as a 32 bit int)
-    s_requestedGLES2_0 = (useGLES2_0 != 0);
+    (void)useGLES2_0;
 }
 }
 #endif
@@ -470,9 +467,6 @@ bool SDL2Window::initialize() {
 	
 	arx_assert(!m_displayModes.empty());
 	
-	#ifdef ANDROID
-	g_useGLES2_0 = s_requestedGLES2_0;
-	#endif
 	
 	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 	
@@ -545,13 +539,11 @@ bool SDL2Window::initialize() {
                 }
                 SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, flags);
 
-                // The OpenGL ES 3 feature level is OpenGL ES 3.2 (GLSL ES 3.20, vertex attrib binding,
-                // base vertex draws); without a 3.2 context the OpenGL ES 2.0 one is used.
-                SDL_Log(g_useGLES2_0 ? "Legacy OpenGL ES 2.0 is using for rendering" :
-                        "OpenGL ES 3.2 is using for rendering");
+                // OpenGL ES 3.2 only (GLSL ES 3.20, vertex attrib binding, base vertex draws)
+                SDL_Log("OpenGL ES 3.2 is using for rendering");
                 SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, g_useGLES2_0 ? 2 : 3);
-                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, g_useGLES2_0 ? 0 : 2);
+                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
                 // Prefer no-error contexts on ANGLE. The renderer does not rely on
                 // GL error polling in the draw loop, and avoiding per-call validation
                 // is important for translation-layer CPU overhead.
@@ -560,29 +552,15 @@ bool SDL2Window::initialize() {
 
                 // Some native GLES drivers and older ANGLE builds do not expose
                 // EGL_KHR_create_context_no_error. Retry the same GLES profile
-                // with normal validation before falling back to GLES 2.0.
+                // with normal validation.
                 if(samples == 0) {
                     SDL_GL_SetAttribute(SDL_GL_CONTEXT_NO_ERROR, 0);
                     samples = createWindowAndGLContext("OpenGL ES (validated context)");
                 }
             }
 
-            // Prefer GLES 3.2, but keep the GLES 2.0 backend available on older
-            // devices. Recreate the SDL window/context with an ES 2 profile only
-            // after all ES 3 debug/non-debug attempts have failed.
-            if(samples == 0 && !g_useGLES2_0) {
-                g_useGLES2_0 = true;
-                SDL_Log("OpenGL ES 3.2 context unavailable; falling back to OpenGL ES 2.0");
-                SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
-                SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-                SDL_GL_SetAttribute(SDL_GL_CONTEXT_NO_ERROR, 1);
-                samples = createWindowAndGLContext("OpenGL ES 2.0 fallback");
-                if(samples == 0) {
-                    SDL_GL_SetAttribute(SDL_GL_CONTEXT_NO_ERROR, 0);
-                    samples = createWindowAndGLContext("OpenGL ES 2.0 validated fallback");
-                }
+            if(samples == 0) {
+                SDL_Log("OpenGL ES 3.2 context unavailable: Arx Libertatis needs OpenGL ES 3.2");
             }
         }
 #endif

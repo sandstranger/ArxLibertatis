@@ -58,7 +58,6 @@
 
 #ifdef ANDROID
 #include "AngleShaderCache.h"
-extern bool g_useGLES2_0;
 
 namespace {
 
@@ -147,15 +146,12 @@ void OpenGLRenderer::initialize() {
 	
 	OpenGLInfo gl;
 #ifdef ANDROID
-	// The OpenGL ES 3 feature level is OpenGL ES 3.2 (GLSL ES 3.20, vertex attrib binding, base
-	// vertex draws): a context below 3.2 gets the OpenGL ES 2.0 feature level instead.
-	if(gl.isES() && !gl.is(3, 2)) {
-		g_useGLES2_0 = true;
+	// OpenGL ES 3.2 only (GLSL ES 3.20, vertex attrib binding, base vertex draws, sample shading, ASTC):
+	// the window asks for nothing older (SDL2Window::initialize())
+	if(!gl.isES() || !gl.is(3, 2)) {
+		LogError << "OpenGL ES 3.2 required, the context is " << gl.versionString();
 	}
-	// Feature level: the legacy OpenGL ES 2.0 mode uses OpenGL ES 2.0 and its extensions
-	// only, even when the driver created a newer context (Mali and Adreno always do).
-	m_glesIsES3 = gl.isES() && gl.is(3, 2) && !g_useGLES2_0;
-	LogInfo << "OpenGL ES feature level: " << (m_glesIsES3 ? "3.2" : "2.0");
+	LogInfo << "OpenGL ES feature level: 3.2";
 	// A failed allocation frees the texture caches first, see GLTexture.cpp.
 	installTextureMemoryNewHandler();
 #endif
@@ -263,9 +259,11 @@ void OpenGLRenderer::initialize() {
 	gldebug::initialize(gl);
 	
 	if(gl.isES()) {
+#ifndef ANDROID
 		if(!gl.is(2, 0)) {
 			LogError << "OpenGL ES 2.0 or newer required";
 		}
+#endif
 	} else {
 		#if ARX_HAVE_EPOXY
 		if(!gl.is(1, 4) || !gl.has("GL_ARB_vertex_buffer_object", 1, 5)) {
@@ -280,7 +278,7 @@ void OpenGLRenderer::initialize() {
 	
 	if(gl.isES()) {
 #ifdef ANDROID
-		m_hasTextureNPOT = m_glesIsES3 || gl.has("GL_OES_texture_npot");
+		m_hasTextureNPOT = true; // OpenGL ES 3.0 core
 #else
 		m_hasTextureNPOT = gl.is(3, 0) || gl.has("GL_OES_texture_npot");
 #endif
@@ -288,7 +286,7 @@ void OpenGLRenderer::initialize() {
 			LogWarning << "Missing OpenGL extension GL_OES_texture_npot";
 		}
 #ifdef ANDROID
-		m_hasSizedTextureFormats = m_glesIsES3 || gl.has("GL_OES_required_internalformat");
+		m_hasSizedTextureFormats = true; // OpenGL ES 3.0 core
 #else
 		m_hasSizedTextureFormats = gl.has("GL_OES_required_internalformat", 3, 0);
 #endif
@@ -306,8 +304,7 @@ void OpenGLRenderer::initialize() {
 		m_hasBGRTextureTransfer = true;
 	}
 	
-	// ASTC LDR: core in OpenGL ES 3.2 (the ES3 feature level's context), an extension anywhere else (the ES 2.0
-	// feature level asks the extension list too: its context may be 3.2 or not)
+	// ASTC LDR: core in OpenGL ES 3.2, an extension anywhere else
 	m_hasTextureASTC = (gl.isES() && gl.is(3, 2)) || gl.has("GL_KHR_texture_compression_astc_ldr");
 	LogInfo << "ASTC LDR textures: " << (m_hasTextureASTC ? "yes" : "no");
 	
@@ -329,12 +326,10 @@ void OpenGLRenderer::initialize() {
 		        gl.has("GL_OES_draw_elements_base_vertex", 3, 2)
 		        || gl.has("GL_EXT_draw_elements_base_vertex");
 #ifdef ANDROID
-		// Base vertex draws are OpenGL ES 3.2 core. The OpenGL ES 2.0 feature level moves the
-		// attribute pointers instead.
+		// Base vertex draws are OpenGL ES 3.2 core
 		ARX_UNUSED(hasBaseVertexExtension);
-		m_hasDrawElementsBaseVertex = m_glesIsES3 && glDrawElementsBaseVertex != nullptr
-		                              && glDrawRangeElementsBaseVertex != nullptr;
-		m_hasDrawRangeElements = m_glesIsES3;
+		m_hasDrawElementsBaseVertex = glDrawElementsBaseVertex != nullptr && glDrawRangeElementsBaseVertex != nullptr;
+		m_hasDrawRangeElements = true;
 		LogInfo << "GLES indexed draws: "
 		        << (m_hasDrawElementsBaseVertex ? "base vertex (OpenGL ES 3.2)" : "shifted vertex attributes");
 #else
@@ -358,16 +353,16 @@ void OpenGLRenderer::initialize() {
 	
 	if(gl.isES()) {
 #ifdef ANDROID
-		// Only trust entry points GLAD actually resolved for this context.
-		// OpenGL ES 2.0 needs GL_OES_mapbuffer as well for glUnmapBufferOES().
-		m_hasCoreMapBufferRange = m_glesIsES3 && glMapBufferRange && glUnmapBuffer;
-		m_hasMapBufferRange = m_hasCoreMapBufferRange
-		                      || (gl.has("GL_EXT_map_buffer_range") && glMapBufferRangeEXT
-		                          && glUnmapBufferOES);
+		// OpenGL ES 3.0 core (only entry points GLAD actually resolved for this context count)
+		m_hasMapBufferRange = glMapBufferRange && glUnmapBuffer && glFlushMappedBufferRange;
+		if(!m_hasMapBufferRange) {
+			LogError << "OpenGL ES 3.0 glMapBufferRange is missing";
+		}
+		// glMapBufferOES() maps a whole buffer synchronously: never used
+		m_hasMapBuffer = false;
 #else
 		// EXT_map_buffer_range requires OpenGL ES 1.1
 		m_hasMapBufferRange = gl.is(3, 0) || gl.has("GL_EXT_map_buffer_range");
-#endif
 		if(!m_hasMapBufferRange) {
 			LogWarning << "Missing OpenGL ES extension GL_EXT_map_buffer_range";
 		}
@@ -376,17 +371,16 @@ void OpenGLRenderer::initialize() {
 		if(!m_hasMapBuffer) {
 			LogWarning << "Missing OpenGL extension GL_OES_mapbuffer";
 		}
+#endif
 #ifdef ANDROID
 		LogInfo << "GLES vertex and index upload: "
 		        << (m_hasMapBufferRange ? "unsynchronized glMapBufferRange + orphaning"
 		                                : "client memory streaming");
 
-		m_glesDepthFormat = (m_glesIsES3 || gl.has("GL_OES_depth24")) ? GL_DEPTH_COMPONENT24_OES
-		                                                               : GL_DEPTH_COMPONENT16;
+		m_glesDepthFormat = GL_DEPTH_COMPONENT24;
 		
-		// Attachment invalidation at the end of render passes
-		m_hasInvalidateFramebuffer = m_glesIsES3 && glInvalidateFramebuffer;
-		m_hasDiscardFramebuffer = gl.has("GL_EXT_discard_framebuffer") && glDiscardFramebufferEXT;
+		// Attachment invalidation at the end of render passes (OpenGL ES 3.0 core)
+		m_hasInvalidateFramebuffer = glInvalidateFramebuffer != nullptr;
 
 		// Multisampling with the samples resolved in tile memory:
 		//  - GL_EXT_multisampled_render_to_texture renders into a single-sampled texture
@@ -395,7 +389,6 @@ void OpenGLRenderer::initialize() {
 		//    glBlitFramebuffer().
 		m_glesMaxMSAASamples = 0;
 		m_glesMSAAResolveBlit = false;
-		m_glesMSAABlitANGLE = false;
 		/*
 		 * Under ANGLE the render-to-texture path comes first too. ANGLE pre-rotates the window
 		 * whenever the device is turned from its natural orientation (a landscape game on a
@@ -414,11 +407,8 @@ void OpenGLRenderer::initialize() {
 		const char * glVersionName = reinterpret_cast<const char *>(glGetString(GL_VERSION));
 		const bool angle = (glRendererName && std::strstr(glRendererName, "ANGLE"))
 		                   || (glVersionName && std::strstr(glVersionName, "ANGLE"));
-		const bool es3Blit = m_glesIsES3 && glRenderbufferStorageMultisample && glBlitFramebuffer
+		const bool es3Blit = glRenderbufferStorageMultisample && glBlitFramebuffer
 		                     && glGetFramebufferAttachmentParameteriv;
-		const bool angleBlit = gl.has("GL_ANGLE_framebuffer_multisample") && gl.has("GL_ANGLE_framebuffer_blit")
-		                       && gl.has("GL_OES_rgb8_rgba8")
-		                       && glRenderbufferStorageMultisampleANGLE && glBlitFramebufferANGLE;
 		if(gl.has("GL_EXT_multisampled_render_to_texture")
 		   && glFramebufferTexture2DMultisampleEXT && glRenderbufferStorageMultisampleEXT) {
 			GLint maxSamples = 0;
@@ -429,14 +419,6 @@ void OpenGLRenderer::initialize() {
 			glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
 			m_glesMaxMSAASamples = std::max(0, int(maxSamples));
 			m_glesMSAAResolveBlit = true;
-		} else if(angleBlit) {
-			// OpenGL ES 2.0 feature level under ANGLE: the same multisampled framebuffer and
-			// resolve through GL_ANGLE_framebuffer_multisample and GL_ANGLE_framebuffer_blit.
-			GLint maxSamples = 0;
-			glGetIntegerv(GL_MAX_SAMPLES_ANGLE, &maxSamples);
-			m_glesMaxMSAASamples = std::max(0, int(maxSamples));
-			m_glesMSAAResolveBlit = true;
-			m_glesMSAABlitANGLE = true;
 		}
 		// Never more than 4x, whatever the driver offers (ANGLE's Vulkan backend reports 8x on
 		// Mali): on a tiler every sample costs tile memory and resolve work, and 8x shrinks the
@@ -446,35 +428,24 @@ void OpenGLRenderer::initialize() {
 			// The blit resolve can only become a resolve attachment if the multisampled color
 			// format matches the window surface, and the resolved texture of
 			// GL_EXT_multisampled_render_to_texture is not blitted into RGB565 windows (see
-			// createMultisampleResolveFramebuffer()). Query it the way the actual context
-			// version allows: OpenGL ES 3.0 describes the window as attachments of the
-			// default framebuffer, OpenGL ES 2.0 has the x_BITS state.
+			// createMultisampleResolveFramebuffer()): the window as attachments of the default framebuffer.
 			GLint red = 0, green = 0, blue = 0, alpha = 0;
-			if(gl.is(3, 0) && glGetFramebufferAttachmentParameteriv) {
-				glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &red);
-				glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green);
-				glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE, &blue);
-				glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &alpha);
-			} else {
-				glGetIntegerv(GL_RED_BITS, &red);
-				glGetIntegerv(GL_GREEN_BITS, &green);
-				glGetIntegerv(GL_BLUE_BITS, &blue);
-				glGetIntegerv(GL_ALPHA_BITS, &alpha);
-			}
+			glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &red);
+			glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green);
+			glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE, &blue);
+			glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &alpha);
 			if(red == 5 && green == 6 && blue == 5 && alpha == 0) {
 				m_glesWindowColorFormat = GL_RGB565;
 			} else if(alpha == 0) {
-				m_glesWindowColorFormat = GL_RGB8_OES;
+				m_glesWindowColorFormat = GL_RGB8;
 			} else {
-				m_glesWindowColorFormat = GL_RGBA8_OES;
+				m_glesWindowColorFormat = GL_RGBA8;
 			}
 		}
 		LogInfo << "GLES render passes" << (angle ? " (ANGLE)" : "") << ": "
-		        << (m_hasInvalidateFramebuffer ? "glInvalidateFramebuffer"
-		            : m_hasDiscardFramebuffer ? "glDiscardFramebufferEXT" : "no invalidation")
+		        << (m_hasInvalidateFramebuffer ? "glInvalidateFramebuffer" : "no invalidation")
 		        << ", MSAA: "
 		        << (m_glesMaxMSAASamples <= 1 ? "not supported"
-		            : m_glesMSAABlitANGLE ? "multisampled framebuffer + glBlitFramebufferANGLE resolve"
 		            : m_glesMSAAResolveBlit ? "multisampled framebuffer + glBlitFramebuffer resolve"
 		            : "GL_EXT_multisampled_render_to_texture")
 		        << (m_glesMaxMSAASamples > 1 && !m_glesMSAAResolveBlit && angle
@@ -482,9 +453,9 @@ void OpenGLRenderer::initialize() {
 		                                     : " (ANGLE: emulated, a transient multisampled image)")
 		            : "");
 		
-		// Program binaries for the shader cache (OpenGL ES 3.2 feature level only)
+		// Program binaries for the shader cache
 		m_glesProgramBinaryFormats.clear();
-		if(m_glesIsES3 && glGetProgramBinary && glProgramBinary && glProgramParameteri) {
+		if(glGetProgramBinary && glProgramBinary && glProgramParameteri) {
 			GLint count = 0;
 			glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
 			if(count > 0) {
@@ -497,8 +468,7 @@ void OpenGLRenderer::initialize() {
 		            : std::to_string(m_glesProgramBinaryFormats.size()) + " format(s)");
 		
 		/*
-		 * Dynamic lighting in the vertex shader (OpenGL ES 3.2 feature level only): light
-		 * data in two uniform blocks, the light set as an integer attribute and 8 vertex
+		 * Dynamic lighting in the vertex shader: light data in two uniform blocks, the light set as an integer attribute and 8 vertex
 		 * attributes. The default uniform block only keeps the 6 vectors the other
 		 * programs use as well. The buffers are bound at offset 0, so the offset alignment
 		 * does not restrict anything.
@@ -506,7 +476,7 @@ void OpenGLRenderer::initialize() {
 		m_glesLightingSupported = false;
 		m_glesMaxLights = 0;
 		m_glesMaxLightSets = 0;
-		if(m_glesIsES3 && m_hasCoreMapBufferRange && glBindBufferBase && glGetUniformBlockIndex
+		if(m_hasMapBufferRange && glBindBufferBase && glGetUniformBlockIndex
 		   && glUniformBlockBinding && glGetActiveUniformBlockiv && glVertexAttribIPointer
 		   && glVertexAttribI4ui) {
 			GLint maxBlockSize = 0;
@@ -584,7 +554,7 @@ void OpenGLRenderer::initialize() {
 	if(gl.isES()) {
 #ifdef ANDROID
 		// Per-sample shading for crisp alpha cutout antialiasing: OpenGL ES 3.2 core
-		m_hasSampleShading = m_glesIsES3 && glMinSampleShading != nullptr;
+		m_hasSampleShading = glMinSampleShading != nullptr;
 		LogInfo << "GLES sample shading: " << (m_hasSampleShading ? "OpenGL ES 3.2" : "not supported");
 #else
 		m_hasSampleShading = gl.has("GL_OES_sample_shading", 3, 2);
@@ -652,7 +622,7 @@ void OpenGLRenderer::reinit() {
 	// Its vertex array objects are gone with the old one.
 	forgetGLESVertexLayouts();
 	resetVertexArrayState();
-	setGLESVertexLayouts(m_glesIsES3);
+	setGLESVertexLayouts(true);
 	viewport = Rect();
 	m_scissor = Rect();
 	maxTextureStage = 0;
@@ -1486,7 +1456,7 @@ bool OpenGLRenderer::getSnapshot(Image & image) {
 	
 	image.create(size_t(size.x), size_t(size.y), Image::Format_R8G8B8);
 #ifdef ANDROID
-	// GLES 2 only guarantees RGBA readback. Strip alpha after reading to keep
+	// OpenGL ES guarantees RGBA readback only. Strip alpha after reading to keep
 	// the renderer's existing RGB Image contract.
 	Image rgba;
 	rgba.create(size_t(size.x), size_t(size.y), Image::Format_R8G8B8A8);
@@ -1501,13 +1471,8 @@ bool OpenGLRenderer::getSnapshot(Image & image) {
 			glDisable(GL_SCISSOR_TEST);
 		}
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GL_NONE);
-		if(m_glesMSAABlitANGLE) {
-			glBlitFramebufferANGLE(0, 0, samples.x, samples.y, 0, 0, samples.x, samples.y,
-			                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
-		} else {
-			glBlitFramebuffer(0, 0, samples.x, samples.y, 0, 0, samples.x, samples.y,
-			                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
-		}
+		glBlitFramebuffer(0, 0, samples.x, samples.y, 0, 0, samples.x, samples.y,
+		                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		if(m_scissor.isValid()) {
 			glEnable(GL_SCISSOR_TEST);
 		}
@@ -2084,22 +2049,11 @@ GLuint buildGLESProgram(const std::string & vertexSource, const std::string & fr
 }
 
 /*
- * Shader sources are assembled as <prefix><variant defines><body>.
- * The prefix maps the few keywords that differ between GLSL ES 1.00 and 3.20,
- * so both language versions share one body and cannot drift apart.
- * "#version" has to stay on the very first line for GLSL ES 3.20.
- * ARX_GLSL_300 marks the GLSL ES 3.x language (3.20 on the OpenGL ES 3.2 feature level).
+ * Shader sources are assembled as <prefix><variant defines><body>, GLSL ES 3.20.
+ * "#version" has to stay on the very first line.
  */
-const char * const glesShaderPrefix100 =
-	"#define ARX_VS_IN attribute\n"
-	"#define ARX_VARYING_OUT varying\n"
-	"#define ARX_VARYING_IN varying\n"
-	"#define ARX_TEXTURE texture2D\n"
-	"#define ARX_FRAG_COLOR gl_FragColor\n";
-
-const char * const glesShaderPrefix300 =
+const char * const glesShaderPrefix =
 	"#version 320 es\n"
-	"#define ARX_GLSL_300 1\n"
 	"#define ARX_VS_IN in\n"
 	"#define ARX_VARYING_OUT out\n"
 	"#define ARX_VARYING_IN in\n"
@@ -2108,7 +2062,7 @@ const char * const glesShaderPrefix300 =
 
 /*
  * Variants: ARX_STAGES (0, 1 or 3 texture stages), ARX_ALPHA_CUTOUT, ARX_FOG, ARX_GAMMA and
- * ARX_LIGHTING (GLSL ES 3.20 only).
+ * ARX_LIGHTING.
  * Nothing in the shaders branches on uniforms, values that only depend on uniforms
  * (MVP matrix, fog plane and scale, texture combiner coefficients) come from the CPU.
  * Linear fog is evaluated per vertex: the fog factor is affine in the vertex position,
@@ -2230,9 +2184,7 @@ precision mediump float;
 #else
 #define ARX_HIGHP mediump
 #endif
-#ifdef ARX_GLSL_300
 out vec4 arxFragColor;
-#endif
 ARX_VARYING_IN mediump vec4 vColor;
 #ifdef ARX_GAMMA
 uniform float uInvGamma;
@@ -2316,9 +2268,7 @@ precision mediump float;
 #else
 #define ARX_HIGHP mediump
 #endif
-#ifdef ARX_GLSL_300
 out vec4 arxFragColor;
-#endif
 uniform sampler2D uTexture;
 ARX_VARYING_IN ARX_HIGHP vec2 vTexCoord;
 void main() {
@@ -2391,14 +2341,14 @@ bool OpenGLRenderer::initializeGLESProgram() {
 
 	// Programs are built once and stay resident (acquireGLESProgram(), see glesProgramDefaultEstimate).
 	// The variants of an ordinary scene are built here, never while rendering; the others on their
-	// first use. On the OpenGL ES 3.2 feature level linked programs are cached on disk when a cache
-	// directory is set, so building one is a binary load rather than a compile.
+	// first use. Linked programs are cached on disk when a cache directory is set, so building one
+	// is a binary load rather than a compile.
 	m_glesProgramStats = GLESProgramCacheStats();
 	m_glesProgramCacheEnabled = false;
 	GLESProgramCache cacheStorage;
 	GLESProgramCache * cache = nullptr;
 	const std::string programCacheDir = glesProgramCacheDir();
-	if(m_glesIsES3 && !m_glesProgramBinaryFormats.empty() && !programCacheDir.empty()) {
+	if(!m_glesProgramBinaryFormats.empty() && !programCacheDir.empty()) {
 		mkdir(programCacheDir.c_str(), 0700);
 		cacheStorage.directory = programCacheDir;
 		cacheStorage.formats = &m_glesProgramBinaryFormats;
@@ -2414,10 +2364,10 @@ bool OpenGLRenderer::initializeGLESProgram() {
 		m_glesProgramCacheDriverHash = driverHash;
 	}
 
-	const std::string prefix = g_useGLES2_0 ? glesShaderPrefix100 : glesShaderPrefix300;
+	const std::string prefix = glesShaderPrefix;
 
 	// Lighting variants are an optimization: if they fail, the CPU lights everything
-	bool lighting = m_glesIsES3 && m_glesLightingSupported;
+	bool lighting = m_glesLightingSupported;
 	m_glesLightBufferSize = 0;
 	m_glesLightSetBufferSize = 0;
 
@@ -2488,9 +2438,8 @@ bool OpenGLRenderer::initializeGLESProgram() {
 	}
 
 	// Copy of the resolved MSAA image into the window surface. Only the
-	// GL_EXT_multisampled_render_to_texture path can need it (OpenGL ES 2.0 feature level, or
-	// as the fallback of its blit), the multisampled framebuffer path resolves into the window
-	// with glBlitFramebuffer() itself.
+	// GL_EXT_multisampled_render_to_texture path can need it (the fallback of its blit), the
+	// multisampled framebuffer path resolves into the window with glBlitFramebuffer() itself.
 	if(m_glesMaxMSAASamples > 1 && !m_glesMSAAResolveBlit) {
 		m_glesCopyProgram = buildGLESProgram(prefix + glesCopyVertexShader, prefix + glesCopyFragmentShader,
 		                                     cache);
@@ -2541,7 +2490,7 @@ bool OpenGLRenderer::initializeGLESProgram() {
 		cleanGLESProgramCache(*cache);
 		LogInfo << "GLES program cache: " << m_glesProgramStats.diskLoads << " loaded, "
 		        << m_glesProgramStats.compiles << " compiled (" << cache->directory << ")";
-	} else if(m_glesIsES3 && !programCacheDir.empty()) {
+	} else if(!programCacheDir.empty()) {
 		LogInfo << "GLES program cache disabled: the driver has no program binary formats";
 	}
 	LogInfo << "GLES programs: " << built << " prewarmed (" << (m_glesProgramBytes / 1024)
@@ -2552,7 +2501,7 @@ bool OpenGLRenderer::initializeGLESProgram() {
 
 std::string OpenGLRenderer::glesProgramDefines(size_t variant) const {
 
-	std::string defines = g_useGLES2_0 ? glesShaderPrefix100 : glesShaderPrefix300;
+	std::string defines = glesShaderPrefix;
 	defines += "#define ARX_STAGES ";
 	defines += std::to_string(glesStageCounts[variant >> GLESProgramStageBucketShift]);
 	defines += "\n";
@@ -3318,8 +3267,8 @@ void OpenGLRenderer::drawLitTriangles(const TexturedVertex * vertices, const Tex
  *    write-back (GL_EXT_multisampled_render_to_texture), the extra samples never reach
  *    memory. The window surface cannot be that texture, so the image needs one more
  *    pass into the window: a glBlitFramebuffer() from a single-sampled framebuffer
- *    around the texture on the OpenGL ES 3.2 feature level (no shader, no draw state),
- *    a full-screen copy draw otherwise.
+ *    around the texture (no shader, no draw state), a full-screen copy draw where the
+ *    window cannot take the blit (RGB565, a multisampled window).
  *  - Without that extension the multisampled framebuffer is resolved into the window
  *    with glBlitFramebuffer() while its render pass is still open (one pass under ANGLE
  *    as long as it does not pre-rotate the window).
@@ -3373,7 +3322,7 @@ void OpenGLRenderer::startRenderPass() {
 
 void OpenGLRenderer::invalidateAttachments(bool defaultFramebuffer, bool color, bool depth) {
 
-	if(!m_hasInvalidateFramebuffer && !m_hasDiscardFramebuffer) {
+	if(!m_hasInvalidateFramebuffer) {
 		return;
 	}
 
@@ -3394,11 +3343,7 @@ void OpenGLRenderer::invalidateAttachments(bool defaultFramebuffer, bool color, 
 		return;
 	}
 
-	if(m_hasInvalidateFramebuffer) {
-		glInvalidateFramebuffer(GL_FRAMEBUFFER, count, attachments);
-	} else {
-		glDiscardFramebufferEXT(GL_FRAMEBUFFER, count, attachments);
-	}
+	glInvalidateFramebuffer(GL_FRAMEBUFFER, count, attachments);
 
 }
 
@@ -3428,21 +3373,12 @@ bool OpenGLRenderer::updateMultisampleFramebuffer() {
 		// Drivers round the sample count up to one they support (Mali has no 2x MSAA).
 		glGenRenderbuffers(1, &m_glesMSAAColorBuffer);
 		glBindRenderbuffer(GL_RENDERBUFFER, m_glesMSAAColorBuffer);
-		if(m_glesMSAABlitANGLE) {
-			glRenderbufferStorageMultisampleANGLE(GL_RENDERBUFFER, samples, m_glesWindowColorFormat,
-			                                      size.x, size.y);
-		} else {
-			glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, m_glesWindowColorFormat, size.x, size.y);
-		}
+		glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, m_glesWindowColorFormat, size.x, size.y);
 		GLint actualSamples = 0;
 		glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &actualSamples);
 		glGenRenderbuffers(1, &m_glesMSAADepth);
 		glBindRenderbuffer(GL_RENDERBUFFER, m_glesMSAADepth);
-		if(m_glesMSAABlitANGLE) {
-			glRenderbufferStorageMultisampleANGLE(GL_RENDERBUFFER, samples, m_glesDepthFormat, size.x, size.y);
-		} else {
-			glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, m_glesDepthFormat, size.x, size.y);
-		}
+		glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, m_glesDepthFormat, size.x, size.y);
 		glBindRenderbuffer(GL_RENDERBUFFER, GL_NONE);
 
 		glGenFramebuffers(1, &m_glesMSAAFramebuffer);
@@ -3463,9 +3399,8 @@ bool OpenGLRenderer::updateMultisampleFramebuffer() {
 		m_glesMSAASize = size;
 		m_MSAALevel = int(m_glesMSAASamples);
 
-		LogInfo << "Using " << m_glesMSAASamples << "x MSAA (multisampled framebuffer, "
-		        << (m_glesMSAABlitANGLE ? "glBlitFramebufferANGLE" : "glBlitFramebuffer")
-		        << " resolve) at " << size.x << "x" << size.y;
+		LogInfo << "Using " << m_glesMSAASamples << "x MSAA (multisampled framebuffer, glBlitFramebuffer resolve) at "
+		        << size.x << "x" << size.y;
 
 		return true;
 	}
@@ -3474,8 +3409,7 @@ bool OpenGLRenderer::updateMultisampleFramebuffer() {
 	glGenTextures(1, &m_glesMSAAColor);
 	glActiveTexture(GL_TEXTURE0 + glesCopyTextureUnit);
 	glBindTexture(GL_TEXTURE_2D, m_glesMSAAColor);
-	glTexImage2D(GL_TEXTURE_2D, 0, m_glesIsES3 ? GL_RGBA8 : GL_RGBA, size.x, size.y, 0,
-	             GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, size.x, size.y);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -3536,7 +3470,7 @@ bool OpenGLRenderer::createMultisampleResolveFramebuffer() {
 	 * GL_EXT_multisampled_render_to_texture defines reads from its own framebuffer.
 	 * Blits skip dithering, which the copy draw applies to RGB565 windows: those keep it.
 	 */
-	if(!m_glesIsES3 || !glBlitFramebuffer || m_glesMSAAColorBlitFailed
+	if(!glBlitFramebuffer || m_glesMSAAColorBlitFailed
 	   || m_glesWindowColorFormat == GL_RGB565) {
 		return false;
 	}
@@ -3622,18 +3556,10 @@ void OpenGLRenderer::resolveMultisampleFramebuffer() {
 			glDisable(GL_SCISSOR_TEST);
 		}
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GL_NONE);
-		if(m_glesMSAABlitANGLE) {
-			glBlitFramebufferANGLE(0, 0, size.x, size.y, 0, 0, size.x, size.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-			// The samples are not needed anymore either. glDiscardFramebufferEXT() only
-			// takes GL_FRAMEBUFFER, so bind the multisampled framebuffer for it again.
-			glBindFramebuffer(GL_FRAMEBUFFER, m_glesMSAAFramebuffer);
-			invalidateAttachments(false, true, false);
-		} else {
-			glBlitFramebuffer(0, 0, size.x, size.y, 0, 0, size.x, size.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-			// The samples are not needed anymore either.
-			const GLenum color = GL_COLOR_ATTACHMENT0;
-			glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 1, &color);
-		}
+		glBlitFramebuffer(0, 0, size.x, size.y, 0, 0, size.x, size.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		// The samples are not needed anymore either.
+		const GLenum color = GL_COLOR_ATTACHMENT0;
+		glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 1, &color);
 		glBindFramebuffer(GL_FRAMEBUFFER, GL_NONE);
 		if(m_scissor.isValid()) {
 			glEnable(GL_SCISSOR_TEST);

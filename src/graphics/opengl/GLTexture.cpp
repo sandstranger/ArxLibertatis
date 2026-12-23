@@ -44,11 +44,6 @@
 #include <android/log.h>
 #endif
 
-#ifdef ANDROID
-extern bool g_useGLES2_0;
-#else
-static constexpr bool g_useGLES2_0 = false;
-#endif
 
 // Scratch memory of the ASTC compression, guarded by s_textureBuffersMutex. It grows to the largest texture being
 // compressed and goes back to the system when the uploads stop for a while (trimTextureUploadMemoryIfIdle) and on low
@@ -582,8 +577,7 @@ static bool UploadAstcChain(OpenGLRenderer *renderer, GLuint tex, const std::vec
             tex
     );
 
-    // (OpenGL ES 2.0 has no level range: the chain is complete down to 1x1, or a single level sampled without mips)
-    if (!g_useGLES2_0) {
+    {
 
         glTexParameteri(
                 GL_TEXTURE_2D,
@@ -664,9 +658,7 @@ static bool UploadAstcChain(OpenGLRenderer *renderer, GLuint tex, const std::vec
     }
 
     // the texture object may have had a one or two channel image before
-    if (!g_useGLES2_0) {
-        SetTextureSwizzle(GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA);
-    }
+    SetTextureSwizzle(GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA);
 
     glTexParameteri(
             GL_TEXTURE_2D,
@@ -744,7 +736,7 @@ static uint64_t AstcSourceKey(OpenGLRenderer *renderer, const res::path &file, T
             renderer->hasIntensityTextures() ? 1u : 0u,
             renderer->hasBGRTextureTransfer() ? 1u : 0u,
             renderer->hasTextureNPOT() ? 1u : 0u,
-            g_useGLES2_0 ? 1u : 0u,
+            0u, // (was the OpenGL ES 2.0 feature level: 0 keeps the keys of the cached chains)
     };
 
     std::string key = stamp;
@@ -1172,28 +1164,28 @@ void GLTexture::upload() {
     const Image::Format sourceFormat = m_image.getFormat();
 
     if (!isIntensity() && sourceFormat == Image::Format_R8G8B8A8) {
-        internal = g_useGLES2_0 ? GL_RGBA : GL_RGBA8;
+        internal = GL_RGBA8;
         format = GL_RGBA;
     } else if (!isIntensity() && sourceFormat == Image::Format_R8G8B8) {
-        internal = g_useGLES2_0 ? GL_RGB : GL_RGB8;
+        internal = GL_RGB8;
         format = GL_RGB;
-    } else if (!g_useGLES2_0 && !isIntensity() && sourceFormat == Image::Format_L8A8) {
+    } else if (!isIntensity() && sourceFormat == Image::Format_L8A8) {
         internal = GL_RG8;
         format = GL_RG;
         swizzle[0] = swizzle[1] = swizzle[2] = GL_RED;
         swizzle[3] = GL_GREEN;
-    } else if (!g_useGLES2_0 && !isIntensity() && sourceFormat == Image::Format_L8) {
+    } else if (!isIntensity() && sourceFormat == Image::Format_L8) {
         internal = GL_R8;
         format = GL_RED;
         swizzle[0] = swizzle[1] = swizzle[2] = GL_RED;
         swizzle[3] = GL_ONE;
-    } else if (!g_useGLES2_0 && !isIntensity() && sourceFormat == Image::Format_A8) {
+    } else if (!isIntensity() && sourceFormat == Image::Format_A8) {
         internal = GL_R8;
         format = GL_RED;
         swizzle[0] = swizzle[1] = swizzle[2] = GL_ONE;
         swizzle[3] = GL_RED;
     } else {
-        // OpenGL ES 2.0 feature level: the RGBA copy as before.
+        // Intensity textures and the other formats: an RGBA copy.
         glesImage.create(m_image.getWidth(), m_image.getHeight(), Image::Format_R8G8B8A8);
         const unsigned char * source = m_image.getData();
         unsigned char * destination = glesImage.getData();
@@ -1262,14 +1254,12 @@ void GLTexture::upload() {
         }
 
         uploadImage = &glesImage;
-        internal = g_useGLES2_0 ? GL_RGBA : GL_RGBA8;
+        internal = GL_RGBA8;
         format = GL_RGBA;
     }
 
-    if (!g_useGLES2_0) {
-        // also back to the identity when the texture object had a one or two channel image
-        SetTextureSwizzle(swizzle[0], swizzle[1], swizzle[2], swizzle[3]);
-    }
+    // also back to the identity when the texture object had a one or two channel image
+    SetTextureSwizzle(swizzle[0], swizzle[1], swizzle[2], swizzle[3]);
 
     const Image &textureImage = *uploadImage;
 #else
@@ -1331,9 +1321,7 @@ void GLTexture::upload() {
 #ifndef ANDROID
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 #else
-        if(!g_useGLES2_0) {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 #endif
     }
 
@@ -1445,8 +1433,7 @@ void GLTexture::apply(
     );
 
 #ifdef ANDROID
-    // GLES 3.0 and GLES 2.0 with OES_texture_npot support repeat and mirror
-    // wrapping for NPOT textures. Keep the clamp fallback only when the
+    // OpenGL ES 3.0 supports repeat and mirror wrapping for NPOT textures. Keep the clamp fallback only when the
     // renderer had to pad the texture to a power-of-two size.
     const bool canWrapNPOT = renderer->hasTextureNPOT();
 #else

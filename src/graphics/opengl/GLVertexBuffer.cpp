@@ -201,7 +201,7 @@ void destroyGLESVertexLayouts() {
 
 bool bindGLESVertexLayout(int type, const void * vertices) {
 	if(!glesVertexLayouts || glBoundBuffer == GL_NONE) {
-		// Client memory (or the OpenGL ES 2.0 feature level): pointers in vertex array object 0
+		// Client memory: pointers in vertex array object 0
 		bindGLESVertexArray(GL_NoArray);
 		return false;
 	}

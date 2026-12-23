@@ -156,16 +156,12 @@ public:
 	bool hasMapBuffer() const { return m_hasMapBuffer; }
 	bool hasMapBufferRange() const { return m_hasMapBufferRange; }
 #ifdef ANDROID
-	//! glMapBufferRange() from OpenGL ES 3.0 or GL_EXT_map_buffer_range on OpenGL ES 2.0
+	//! glMapBufferRange() (OpenGL ES 3.0 core)
 	void * mapBufferRange(GLenum target, size_t offset, size_t length, GLbitfield access) const {
-		if(m_hasCoreMapBufferRange) {
-			return glMapBufferRange(target, GLintptr(offset), GLsizeiptr(length), access);
-		}
-		return glMapBufferRangeEXT(target, GLintptr(offset), GLsizeiptr(length), access);
+		return glMapBufferRange(target, GLintptr(offset), GLsizeiptr(length), access);
 	}
 	bool unmapBuffer(GLenum target) const {
-		GLboolean result = m_hasCoreMapBufferRange ? glUnmapBuffer(target) : glUnmapBufferOES(target);
-		return result != GL_FALSE;
+		return glUnmapBuffer(target) != GL_FALSE;
 	}
 #endif
 	bool hasBufferStorage() const { return m_hasBufferStorage; }
@@ -369,10 +365,8 @@ private:
 		size_t overLimit = 0;    //!< trims that could not reach the limits (working set too large)
 	};
 	GLESProgramCacheStats m_glesProgramStats;
-	bool m_hasCoreMapBufferRange = false;
 	std::vector<GLint> m_glesProgramBinaryFormats;
 	bool m_hasInvalidateFramebuffer = false;
-	bool m_hasDiscardFramebuffer = false;
 	bool m_glesBlendEnabled = false;
 	
 	// Streaming element array buffer (written with unsynchronized maps, orphaned on wrap)
@@ -403,7 +397,6 @@ private:
 	GLbitfield m_glesPassCleared = 0;
 	
 	// MSAA framebuffer: GL_EXT_multisampled_render_to_texture color texture + depth
-	bool m_glesIsES3 = false;
 	GLenum m_glesDepthFormat = GL_DEPTH_COMPONENT16;
 	int m_glesMaxMSAASamples = 0;
 	GLsizei m_glesMSAASamples = 0;
@@ -411,7 +404,6 @@ private:
 	GLuint m_glesMSAAColor = 0;
 	GLuint m_glesMSAAColorBuffer = 0;
 	bool m_glesMSAAResolveBlit = false;
-	bool m_glesMSAABlitANGLE = false;
 	GLenum m_glesWindowColorFormat = GL_RGBA8;
 	GLuint m_glesMSAADepth = 0;
 	Vec2i m_glesMSAASize = Vec2i(0);
