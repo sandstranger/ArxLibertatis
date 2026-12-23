@@ -356,7 +356,9 @@ private:
 		GLESProgramGamma = 1 << 2,
 		GLESProgramLighting = 1 << 3, // OpenGL ES 3.2 feature level only
 		GLESProgramStageBucketShift = 4,
-		GLESProgramStageBucketCount = 3, // 0, 1 or 3 texture stages
+		// 0, 1 or 3 texture stages; 3 and 4: one stage with the combiner of nearly every draw compiled in (color
+		// modulated, alpha the texture's; both modulated) instead of the general one and its coefficients
+		GLESProgramStageBucketCount = 5,
 		GLESProgramVariantCount = GLESProgramStageBucketCount << GLESProgramStageBucketShift
 	};
 	

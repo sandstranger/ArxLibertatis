@@ -1887,7 +1887,10 @@ const GLsizei glesMSAASamples = 2;
 const GLuint glesCopyTextureUnit = 3;
 
 //! Number of texture stages compiled into each stage bucket of the shader variants
-const int glesStageCounts[3] = { 0, 1, 3 };
+const int glesStageCounts[5] = { 0, 1, 3, 1, 1 };
+//! The one-stage buckets with their combiner compiled in (ARX_COMBINE0_*)
+const size_t glesBucketModulateSelect = 3; //!< color op modulate, alpha op select the texture's
+const size_t glesBucketModulate = 4;       //!< color and alpha op modulate
 
 /*
  * Linked programs are not evicted: a built variant stays until the renderer shuts down.
@@ -2315,9 +2318,11 @@ uniform float uGammaInverted;
 #endif
 #if ARX_STAGES >= 1
 uniform sampler2D uTexture0;
+#if !defined(ARX_COMBINE0_MODULATE_SELECT) && !defined(ARX_COMBINE0_MODULATE)
 uniform vec4 uStageA0;
 uniform vec4 uStageB0;
 uniform vec4 uStageC0;
+#endif
 uniform float uLodBias0;
 ARX_VARYING_IN ARX_HIGHP vec2 vTexCoord0;
 #endif
@@ -2346,7 +2351,16 @@ void main() {
     vec4 color = vColor;
 #if ARX_STAGES >= 1
     vec4 texel0 = ARX_TEXTURE(uTexture0, vTexCoord0, uLodBias0);
+#if defined(ARX_COMBINE0_MODULATE_SELECT)
+    // The combiner below with A = 0, B = (0, 0, 0, 1), C = (1, 1, 1, 0): the products by 0 and the sums with 0
+    // are exact, so is this
+    color = clamp(vec4(color.rgb * texel0.rgb, texel0.a), 0.0, 1.0);
+#elif defined(ARX_COMBINE0_MODULATE)
+    // A = B = 0, C = 1
+    color = clamp(color * texel0, 0.0, 1.0);
+#else
     color = clamp(color * uStageA0 + texel0 * uStageB0 + color * texel0 * uStageC0, 0.0, 1.0);
+#endif
 #endif
 #if ARX_STAGES >= 3
     vec4 texel1 = ARX_TEXTURE(uTexture1, vTexCoord1, uLodBias1);
@@ -2472,7 +2486,7 @@ bool OpenGLRenderer::initializeGLESProgram() {
 	// limit. The gamma bit follows the current brightness setting.
 	const size_t gammaBit = (std::abs(m_glesGamma - 1.f) > 0.001f) ? size_t(GLESProgramGamma) : 0;
 	std::vector<size_t> prewarm;
-	const size_t buckets[3] = { 1, 2, 0 };
+	const size_t buckets[5] = { glesBucketModulateSelect, glesBucketModulate, 1, 2, 0 };
 	for(size_t fog = 0; fog < 2; fog++) {
 		for(size_t bucket : buckets) {
 			for(size_t cutout = 0; cutout < 2; cutout++) {
@@ -2596,6 +2610,11 @@ std::string OpenGLRenderer::glesProgramDefines(size_t variant) const {
 	defines += "#define ARX_STAGES ";
 	defines += std::to_string(glesStageCounts[variant >> GLESProgramStageBucketShift]);
 	defines += "\n";
+	if((variant >> GLESProgramStageBucketShift) == glesBucketModulateSelect) {
+		defines += "#define ARX_COMBINE0_MODULATE_SELECT 1\n";
+	} else if((variant >> GLESProgramStageBucketShift) == glesBucketModulate) {
+		defines += "#define ARX_COMBINE0_MODULATE 1\n";
+	}
 	if(variant & GLESProgramAlphaCutout) {
 		defines += "#define ARX_ALPHA_CUTOUT 1\n";
 	}
@@ -2858,7 +2877,17 @@ void OpenGLRenderer::prepareGLESProgram(bool transformed, bool lit) {
 		}
 	}
 
-	const size_t bucket = (usedStages == 0) ? 0 : (usedStages == 1) ? 1 : 2;
+	size_t bucket = (usedStages == 0) ? 0 : (usedStages == 1) ? 1 : 2;
+	if(bucket == 1) {
+		// Nearly every draw: the combiner compiled in, no coefficients (see glesFragmentShader)
+		const TextureStage::TextureOp colorOp = stages[0]->getColorOp();
+		const TextureStage::TextureOp alphaOp = stages[0]->getAlphaOp();
+		if(colorOp == TextureStage::OpModulate && alphaOp == TextureStage::OpSelectArg1) {
+			bucket = glesBucketModulateSelect;
+		} else if(colorOp == TextureStage::OpModulate && alphaOp == TextureStage::OpModulate) {
+			bucket = glesBucketModulate;
+		}
+	}
 	size_t variant = bucket << GLESProgramStageBucketShift;
 	if(m_glesAlphaCutout) {
 		variant |= GLESProgramAlphaCutout;
