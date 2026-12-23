@@ -373,10 +373,6 @@ void OpenGLRenderer::initialize() {
 		}
 #endif
 #ifdef ANDROID
-		LogInfo << "GLES vertex and index upload: "
-		        << (m_hasMapBufferRange ? "unsynchronized glMapBufferRange + orphaning"
-		                                : "client memory streaming");
-
 		m_glesDepthFormat = GL_DEPTH_COMPONENT24;
 		
 		// Attachment invalidation at the end of render passes (OpenGL ES 3.0 core)
@@ -523,7 +519,17 @@ void OpenGLRenderer::initialize() {
 	
 	if(gl.isES()) {
 		// EXT_buffer_storage requires OpenGL ES 3.1
+#ifdef ANDROID
+		// The context lists it and its entry point is loaded (native drivers and ANGLE): persistent mappings with
+		// explicit flushes for the streams and the dynamic vertex buffers. The mapping itself is checked where a
+		// buffer is made (GLESStreamBuffer, GLESPersistentVertexBuffer), unsynchronized maps without it.
+		m_hasBufferStorage = gl.has("GL_EXT_buffer_storage") && glBufferStorageEXT != nullptr;
+		LogInfo << "GLES buffer storage: "
+		        << (m_hasBufferStorage ? "GL_EXT_buffer_storage, persistent mappings with explicit flushes"
+		                               : "not supported, unsynchronized maps");
+#else
 		m_hasBufferStorage = gl.has("GL_EXT_buffer_storage");
+#endif
 		m_hasBufferUsageStream = gl.is(2, 0);
 	} else {
 #ifndef ANDROID       
@@ -641,17 +647,14 @@ void OpenGLRenderer::reinit() {
 	m_glesMSAAResolveFramebuffer = 0;
 	m_glesMSAAColorBlitVerified = false;
 	m_glesMSAAColorBlitFailed = false;
-	m_glesIndexBuffer = 0;
-	m_glesIndexBufferCapacity = 0;
-	m_glesIndexBufferOffset = 0;
-	m_glesBatchIndexBuffer = 0;
 	m_glesIndexRanges.clear();
-	m_glesImmediateVertexOffset = 0;
 	m_glesLighting = false;
-	m_glesLightBuffer = 0;
-	m_glesLightSetBuffer = 0;
-	m_glesLitVertices = 0;
-	m_glesLitLighting = 0;
+	m_glesLightData = nullptr;
+	m_glesLightSetData = nullptr;
+	// The streams of an old context are gone with it (or with shutdown())
+	m_glesVertexStream.forget();
+	m_glesIndexStream.forget();
+	m_glesUniformStream.forget();
 	m_glesWorldTransformValid = false;
 	m_glesScreenTransformSize = Vec2i(0);
 	m_glalphaToCoverage = false;
@@ -692,14 +695,19 @@ void OpenGLRenderer::reinit() {
 	}
 	Clear(ColorBuffer | DepthBuffer);
 	m_currentTransform = GL_UnsetTransform;
-	if(!initializeGLESProgram()) {
-		LogError << "Android GLES renderer initialization failed";
+	if(!createGLESStreams()) {
+		LogError << "Could not create the GLES streams";
+		destroyGLESStreams();
 		m_TextureStages.clear();
 		resetVertexArrayState();
 		return;
 	}
-	if(hasMapBufferRange()) {
-		m_glesImmediateVertices = createVertexBufferTL(16 * 1024, Stream);
+	if(!initializeGLESProgram()) {
+		LogError << "Android GLES renderer initialization failed";
+		destroyGLESStreams();
+		m_TextureStages.clear();
+		resetVertexArrayState();
+		return;
 	}
 	beginFrame();
 #else
@@ -774,21 +782,9 @@ void OpenGLRenderer::shutdown() {
 #ifdef ANDROID
 	destroyMultisampleFramebuffer();
 	destroyGLESVertexLayouts();
-	m_glesImmediateVertices.reset();
-	if(m_glesIndexBuffer) {
-		unbindIndexBuffer(m_glesIndexBuffer);
-		glDeleteBuffers(1, &m_glesIndexBuffer);
-		m_glesIndexBuffer = 0;
-	}
-	m_glesIndexBufferCapacity = 0;
-	m_glesIndexBufferOffset = 0;
 	m_glesIndexRanges.clear();
-	if(m_glesBatchIndexBuffer) {
-		unbindIndexBuffer(m_glesBatchIndexBuffer);
-		glDeleteBuffers(1, &m_glesBatchIndexBuffer);
-		m_glesBatchIndexBuffer = 0;
-	}
 	shutdownGLESProgram();
+	destroyGLESStreams();
 #endif
 	
 	onRendererShutdown();
@@ -1208,14 +1204,23 @@ static std::unique_ptr<VertexBuffer<Vertex>> createVertexBufferImpl(OpenGLRender
 	}
 	return createVertexBufferImpl<Vertex>(renderer, capacity, usage, std::string_view());
 #else
-	// Never use glMapBufferOES() here: it always maps the whole buffer synchronously,
-	// and ANGLE then has to copy the entire buffer (or wait for the GPU) every time a
-	// buffer that queued draws still read is locked.
-	const bool forceShadow = (setting == "shadow" || setting == "shadow+subdata");
-	if(renderer->hasMapBufferRange() && !forceShadow) {
-		return std::make_unique<GLESMapRangeVertexBuffer<Vertex>>(renderer, capacity, usage);
+	/*
+	 * Streamed buffers (the circular buffers of effects, particles, the interface) write into the frame's vertex
+	 * stream: the same four slots and fences, nothing orphaned. The others (the rooms) are mapped once,
+	 * persistently, and flushed explicitly where they are written. Never glMapBufferOES() (a synchronous map of
+	 * the whole buffer) nor client memory.
+	 */
+	ARX_UNUSED(setting);
+	if(usage == Renderer::Stream) {
+		return std::make_unique<GLESStreamVertexBuffer<Vertex>>(renderer, capacity);
 	}
-	return std::make_unique<GLShadowVertexBuffer<Vertex>>(renderer, capacity, usage);
+	if(renderer->hasBufferStorage()) {
+		auto buffer = std::make_unique<GLESPersistentVertexBuffer<Vertex>>(renderer, capacity, usage);
+		if(buffer->mapped()) {
+			return buffer;
+		}
+	}
+	return std::make_unique<GLESMapRangeVertexBuffer<Vertex>>(renderer, capacity, usage);
 #endif
 }
 
@@ -1256,25 +1261,23 @@ void OpenGLRenderer::drawIndexed(Primitive primitive, const TexturedVertex * ver
 	if(nvertices == 0 || nindices == 0) {
 		return;
 	}
-	
-	if(m_glesImmediateVertices && nvertices <= m_glesImmediateVertices->capacity()) {
-		// Append to a streaming vertex buffer with unsynchronized maps, orphan it on wrap.
-		size_t offset = m_glesImmediateVertexOffset;
-		if(offset + nvertices > m_glesImmediateVertices->capacity()) {
-			offset = 0;
-		}
-		m_glesImmediateVertices->setData(vertices, nvertices, offset, offset ? NoOverwrite : DiscardBuffer);
-		m_glesImmediateVertices->drawIndexed(primitive, nvertices, offset, indices, nindices);
-		m_glesImmediateVertexOffset = offset + nvertices;
+
+	// The vertices go into the frame's vertex stream at a multiple of their size: the first one is the base
+	// vertex of the draw, the vertex array object keeps the stream bound at 0
+	const GLESStreamBuffer::Allocation allocation = m_glesVertexStream.allocate(nvertices * sizeof(TexturedVertex),
+	                                                                            sizeof(TexturedVertex));
+	if(!allocation.data) {
 		return;
 	}
-	
-	// No buffer mapping: let the driver copy the vertices from client memory.
+	std::memcpy(allocation.data, vertices, nvertices * sizeof(TexturedVertex));
+
 	beforeDraw<TexturedVertex>();
-	bindBuffer(GL_NONE);
-	setVertexArray(this, vertices, vertices);
+	bindBuffer(allocation.buffer);
+	// (the key of vertex array object 0's pointers: the stream's buffer, which changes when the stream grows)
+	setVertexArray(this, static_cast<const TexturedVertex *>(nullptr),
+	               reinterpret_cast<const void *>(std::uintptr_t(allocation.buffer)));
 	const void * indexData = streamIndices(indices, nindices);
-	drawIndexedElements(primitive, indexData, nindices, 0, nvertices);
+	drawIndexedElements(primitive, indexData, nindices, allocation.offset / sizeof(TexturedVertex), nvertices);
 	
 #else
 	
@@ -1298,54 +1301,25 @@ const void * OpenGLRenderer::streamIndices(const unsigned short * indices, size_
 	
 	const size_t bytes = count * sizeof(unsigned short);
 	
-	// Indices that uploadIndexRanges() already put into the batch buffer
+	// Indices that uploadIndexRanges() already put into the index stream
 	if(!m_glesIndexRanges.empty()) {
 		auto range = m_glesIndexRanges.find(indices);
 		if(range != m_glesIndexRanges.end() && count <= range->second.count) {
-			bindIndexBuffer(m_glesBatchIndexBuffer);
-			return reinterpret_cast<const void *>(range->second.offset);
+			bindIndexBuffer(m_glesIndexRangesBuffer);
+			return reinterpret_cast<const void *>(m_glesIndexRangesOffset + range->second.offset);
 		}
 	}
-	
-	if(!hasMapBufferRange() || bytes == 0) {
-		// Client memory indices require that no element array buffer is bound.
+
+	// The frame's slot of the index stream: no queued draw reads it, nothing waits, nothing is orphaned
+	const GLESStreamBuffer::Allocation allocation = m_glesIndexStream.allocate(bytes);
+	if(!allocation.data) {
 		bindIndexBuffer(GL_NONE);
 		return indices;
 	}
-	
-	if(!m_glesIndexBuffer) {
-		glGenBuffers(1, &m_glesIndexBuffer);
-	}
-	bindIndexBuffer(m_glesIndexBuffer);
-	
-	// Indices are appended to one buffer. Queued draws may still read everything before
-	// the write position, so only unused space is written, without synchronization.
-	// When the buffer is full it is orphaned with glBufferData(): the driver hands out
-	// new storage and keeps the old one alive for the queued draws.
-	size_t offset = (m_glesIndexBufferOffset + 3) & ~size_t(3);
-	if(offset + bytes > m_glesIndexBufferCapacity) {
-		size_t capacity = std::max(m_glesIndexBufferCapacity, size_t(1024 * 1024));
-		while(capacity < bytes) {
-			capacity *= 2;
-		}
-		m_glesIndexBufferCapacity = capacity;
-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(capacity), nullptr, GL_STREAM_DRAW);
-		offset = 0;
-	}
-	
-	void * buffer = mapBufferRange(GL_ELEMENT_ARRAY_BUFFER, offset, bytes,
-	                               GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-	if(!buffer) {
-		LogError << "Could not map index buffer!";
-		bindIndexBuffer(GL_NONE);
-		return indices;
-	}
-	std::memcpy(buffer, indices, bytes);
-	unmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
-	
-	m_glesIndexBufferOffset = offset + bytes;
-	
-	return reinterpret_cast<const void *>(offset);
+	std::memcpy(allocation.data, indices, bytes);
+	bindIndexBuffer(allocation.buffer);
+
+	return reinterpret_cast<const void *>(allocation.offset);
 }
 
 void OpenGLRenderer::uploadIndexRanges(const IndexRange * ranges, size_t count) {
@@ -1373,41 +1347,20 @@ void OpenGLRenderer::uploadIndexRanges(const IndexRange * ranges, size_t count) 
 		return;
 	}
 
-	if(!m_glesBatchIndexBuffer) {
-		glGenBuffers(1, &m_glesBatchIndexBuffer);
-		if(!m_glesBatchIndexBuffer) {
-			m_glesIndexRanges.clear();
-			return;
-		}
-	}
-	bindIndexBuffer(m_glesBatchIndexBuffer);
-	
+	// One write for all ranges into the frame's slot of the index stream
 	const size_t bytes = total * sizeof(unsigned short);
-	
-	// One write for all ranges into fresh storage: queued draws keep the old one, nothing waits
-	if(hasMapBufferRange()) {
-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(bytes), nullptr, GL_STREAM_DRAW);
-		if(void * buffer = mapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, bytes,
-		                                  GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT)) {
-			char * destination = static_cast<char *>(buffer);
-			for(const auto & range : m_glesIndexRanges) {
-				std::memcpy(destination + range.second.offset, range.first,
-				            range.second.count * sizeof(unsigned short));
-			}
-			if(unmapBuffer(GL_ELEMENT_ARRAY_BUFFER)) {
-				return;
-			}
-		}
+	const GLESStreamBuffer::Allocation allocation = m_glesIndexStream.allocate(bytes);
+	if(!allocation.data) {
+		m_glesIndexRanges.clear();
+		return;
 	}
-	
-	// Without buffer mapping: respecifying the whole buffer with data does not wait either
-	m_glesBatchIndices.resize(total);
+	char * destination = static_cast<char *>(allocation.data);
 	for(const auto & range : m_glesIndexRanges) {
-		std::memcpy(m_glesBatchIndices.data() + range.second.offset / sizeof(unsigned short), range.first,
-		            range.second.count * sizeof(unsigned short));
+		std::memcpy(destination + range.second.offset, range.first, range.second.count * sizeof(unsigned short));
 	}
-	glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(bytes), m_glesBatchIndices.data(), GL_STREAM_DRAW);
-	
+	m_glesIndexRangesBuffer = allocation.buffer;
+	m_glesIndexRangesOffset = allocation.offset;
+
 }
 
 void OpenGLRenderer::drawIndexedElements(Primitive primitive, const void * indices, size_t nindices,
@@ -1425,6 +1378,8 @@ void OpenGLRenderer::drawIndexedElements(Primitive primitive, const void * indic
 	// Passing the vertex range saves the driver from scanning the indices.
 	const bool range = hasDrawRangeElements() && vertexCount > 0;
 	const GLuint end = range ? GLuint(vertexCount - 1) : 0;
+
+	flushGLESStreams();
 	
 	if(baseVertex != 0) {
 		// Only reached when hasDrawElementsBaseVertex() is true, otherwise
@@ -2290,38 +2245,6 @@ void glesCombinerCoefficients(TextureStage::TextureOp op, float & a, float & b, 
 	}
 }
 
-/*!
- * Append the entries after uploaded to a uniform buffer
- *
- * Queued draws only read entries before uploaded, so the new range is written without
- * synchronization (the buffer is orphaned when the entries start over).
- */
-template <typename T>
-void appendGLESUniformData(GLuint buffer, const std::vector<T> & data, size_t & uploaded) {
-
-	if(uploaded >= data.size()) {
-		return;
-	}
-
-	const GLintptr offset = GLintptr(uploaded * sizeof(T));
-	const GLsizeiptr size = GLsizeiptr((data.size() - uploaded) * sizeof(T));
-	const T * source = data.data() + uploaded;
-
-	glBindBuffer(GL_UNIFORM_BUFFER, buffer);
-	void * destination = glMapBufferRange(GL_UNIFORM_BUFFER, offset, size,
-	                                      GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-	bool written = false;
-	if(destination) {
-		std::memcpy(destination, source, size_t(size));
-		written = glUnmapBuffer(GL_UNIFORM_BUFFER) != GL_FALSE;
-	}
-	if(!written) {
-		glBufferSubData(GL_UNIFORM_BUFFER, offset, size, source);
-	}
-
-	uploaded = data.size();
-}
-
 } // namespace
 
 extern "C" {
@@ -2552,15 +2475,8 @@ bool OpenGLRenderer::buildGLESProgramVariant(size_t variant) {
 		m_glesProgramStats.compiles++;
 	}
 	if(id && (variant & GLESProgramLighting)) {
-		// The light buffers are sized for the uniform blocks when they are created: a program
-		// built later must not need bigger ones (all lit variants declare the same blocks).
-		const size_t lightSize = m_glesLightBufferSize;
-		const size_t setSize = m_glesLightSetBufferSize;
-		const bool buffersCreated = m_glesLightBuffer != 0;
-		if(!setupGLESLightingProgram(id)
-		   || (buffersCreated && (m_glesLightBufferSize > lightSize || m_glesLightSetBufferSize > setSize))) {
-			m_glesLightBufferSize = lightSize;
-			m_glesLightSetBufferSize = setSize;
+		// (the blocks' sizes grow the reservations of the next scenes, see uploadGLESLighting())
+		if(!setupGLESLightingProgram(id)) {
 			glDeleteProgram(id);
 			id = 0;
 		}
@@ -2971,32 +2887,13 @@ bool OpenGLRenderer::createGLESLightingBuffers() {
 	m_glesLightBufferSize = std::max(m_glesLightBufferSize, m_glesMaxLights * sizeof(GLESLight));
 	m_glesLightSetBufferSize = std::max(m_glesLightSetBufferSize, m_glesMaxLightSets * sizeof(GLESLightSet));
 
-	glGenBuffers(1, &m_glesLightBuffer);
-	glGenBuffers(1, &m_glesLightSetBuffer);
-	glGenBuffers(1, &m_glesLitVertices);
-	glGenBuffers(1, &m_glesLitLighting);
-	if(!m_glesLightBuffer || !m_glesLightSetBuffer || !m_glesLitVertices || !m_glesLitLighting) {
-		return false;
-	}
-
-	glBindBuffer(GL_UNIFORM_BUFFER, m_glesLightBuffer);
-	glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(m_glesLightBufferSize), nullptr, GL_STREAM_DRAW);
-	glBindBuffer(GL_UNIFORM_BUFFER, m_glesLightSetBuffer);
-	glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(m_glesLightSetBufferSize), nullptr, GL_STREAM_DRAW);
-	glBindBuffer(GL_UNIFORM_BUFFER, GL_NONE);
-
-	// Orphaning keeps the buffer names, so the bindings stay valid
-	glBindBufferBase(GL_UNIFORM_BUFFER, glesLightBinding, m_glesLightBuffer);
-	glBindBufferBase(GL_UNIFORM_BUFFER, glesLightSetBinding, m_glesLightSetBuffer);
-
+	// The blocks are reservations in the uniform stream, the lit vertices go into the vertex stream
 	m_glesLights.reserve(m_glesMaxLights);
 	m_glesLightSets.reserve(m_glesMaxLightSets);
 	m_glesUploadedLights = 0;
 	m_glesUploadedLightSets = 0;
-	m_glesOrphanLightBuffers = false;
-
-	// The streaming buffers get their storage with the first write at offset 0
-	m_glesLitOffset = 0;
+	m_glesLightData = nullptr;
+	m_glesLightSetData = nullptr;
 
 	return true;
 }
@@ -3005,43 +2902,42 @@ void OpenGLRenderer::shutdownGLESLighting() {
 
 	m_glesLighting = false;
 
-	if(m_glesLightBuffer || m_glesLightSetBuffer) {
-		glBindBuffer(GL_UNIFORM_BUFFER, GL_NONE);
+	if(m_glesLightData) {
 		glBindBufferBase(GL_UNIFORM_BUFFER, glesLightBinding, GL_NONE);
 		glBindBufferBase(GL_UNIFORM_BUFFER, glesLightSetBinding, GL_NONE);
 	}
-	if(m_glesLightBuffer) {
-		glDeleteBuffers(1, &m_glesLightBuffer);
-		m_glesLightBuffer = 0;
-	}
-	if(m_glesLightSetBuffer) {
-		glDeleteBuffers(1, &m_glesLightSetBuffer);
-		m_glesLightSetBuffer = 0;
-	}
-
-	clearVertexArray(&m_glesLitVertices);
-	if(m_glesLitVertices) {
-		unbindBuffer(m_glesLitVertices);
-		glDeleteBuffers(1, &m_glesLitVertices);
-		m_glesLitVertices = 0;
-	}
-	if(m_glesLitLighting) {
-		unbindBuffer(m_glesLitLighting);
-		glDeleteBuffers(1, &m_glesLitLighting);
-		m_glesLitLighting = 0;
-	}
-	m_glesLitOffset = 0;
+	m_glesLightData = nullptr;
+	m_glesLightSetData = nullptr;
 
 	m_glesLights.clear();
 	m_glesLightSets.clear();
 	m_glesLightKeys.clear();
 	m_glesUploadedLights = 0;
 	m_glesUploadedLightSets = 0;
-	m_glesOrphanLightBuffers = true;
 	m_glesRoomLightSet = InvalidGPULightSet;
 	m_glesLightSetAttribute = InvalidGPULightSet;
 	m_glesLitDraw = false;
 
+}
+
+bool OpenGLRenderer::createGLESStreams() {
+
+	// Every stream starts small and moves to bigger slots when a frame needs more (see GLESStreamBuffer)
+	GLint uniformAlignment = 0;
+	glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &uniformAlignment);
+	const size_t uniformBlockAlignment = size_t(std::max(uniformAlignment, GLint(16)));
+
+	return m_glesVertexStream.create("vertex", 2 * 1024 * 1024, 16, m_hasBufferStorage)
+	       && m_glesIndexStream.create("index", 512 * 1024, 4, m_hasBufferStorage)
+	       && m_glesUniformStream.create("uniform", 512 * 1024, uniformBlockAlignment, m_hasBufferStorage);
+}
+
+void OpenGLRenderer::destroyGLESStreams() {
+	m_glesVertexStream.destroy();
+	m_glesIndexStream.destroy();
+	m_glesUniformStream.destroy();
+	m_glesLightData = nullptr;
+	m_glesLightSetData = nullptr;
 }
 
 size_t OpenGLRenderer::getMaxGPULightSetSize() const {
@@ -3054,10 +2950,9 @@ void OpenGLRenderer::resetGPULightSets() {
 	m_glesLightSets.clear();
 	m_glesLightKeys.clear();
 
-	if(m_glesUploadedLights != 0 || m_glesUploadedLightSets != 0) {
-		// Queued draws may still read the old entries: the next upload gets new storage
-		m_glesOrphanLightBuffers = true;
-	}
+	// Queued draws may still read the old entries: the next upload reserves new blocks
+	m_glesLightData = nullptr;
+	m_glesLightSetData = nullptr;
 	m_glesUploadedLights = 0;
 	m_glesUploadedLightSets = 0;
 
@@ -3154,38 +3049,43 @@ void OpenGLRenderer::uploadGLESLighting() {
 		return;
 	}
 
-	if(m_glesOrphanLightBuffers) {
-		glBindBuffer(GL_UNIFORM_BUFFER, m_glesLightBuffer);
-		glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(m_glesLightBufferSize), nullptr, GL_STREAM_DRAW);
-		glBindBuffer(GL_UNIFORM_BUFFER, m_glesLightSetBuffer);
-		glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(m_glesLightSetBufferSize), nullptr, GL_STREAM_DRAW);
-		m_glesOrphanLightBuffers = false;
-	}
-
-	appendGLESUniformData(m_glesLightBuffer, m_glesLights, m_glesUploadedLights);
-	appendGLESUniformData(m_glesLightSetBuffer, m_glesLightSets, m_glesUploadedLightSets);
-
-}
-
-void OpenGLRenderer::streamGLESVertices(GLuint buffer, size_t bufferSize, size_t offset, const void * data,
-                                        size_t size) {
-
-	bindBuffer(buffer);
-
-	if(offset == 0) {
-		// First use or wrapped around: new storage, queued draws keep the old one
-		glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bufferSize), nullptr, GL_STREAM_DRAW);
-	}
-
-	// Queued draws never read the range after the previous write position
-	void * destination = mapBufferRange(GL_ARRAY_BUFFER, offset, size, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-	if(destination) {
-		std::memcpy(destination, data, size);
-		if(unmapBuffer(GL_ARRAY_BUFFER)) {
+	if(!m_glesLightData) {
+		// The scene's blocks, whole (the light sets index into them): a reservation in the frame's slot of the
+		// uniform stream, appended to until the next resetGPULightSets() or frame
+		const GLESStreamBuffer::Allocation lights = m_glesUniformStream.allocate(m_glesLightBufferSize, 0, false);
+		const GLESStreamBuffer::Allocation sets = m_glesUniformStream.allocate(m_glesLightSetBufferSize, 0, false);
+		if(!lights.data || !sets.data) {
 			return;
 		}
+		glBindBufferRange(GL_UNIFORM_BUFFER, glesLightBinding, lights.buffer, GLintptr(lights.offset),
+		                  GLsizeiptr(m_glesLightBufferSize));
+		glBindBufferRange(GL_UNIFORM_BUFFER, glesLightSetBinding, sets.buffer, GLintptr(sets.offset),
+		                  GLsizeiptr(m_glesLightSetBufferSize));
+		m_glesLightData = static_cast<char *>(lights.data);
+		m_glesLightSetData = static_cast<char *>(sets.data);
+		m_glesLightBuffer = lights.buffer;
+		m_glesLightOffset = lights.offset;
+		m_glesLightSetBuffer = sets.buffer;
+		m_glesLightSetOffset = sets.offset;
+		m_glesUploadedLights = 0;
+		m_glesUploadedLightSets = 0;
 	}
-	glBufferSubData(GL_ARRAY_BUFFER, GLintptr(offset), GLsizeiptr(size), data);
+
+	// Only the entries added since the last upload: draws already issued read the ones before
+	if(m_glesUploadedLights < m_glesLights.size()) {
+		const size_t offset = m_glesUploadedLights * sizeof(GLESLight);
+		const size_t bytes = (m_glesLights.size() - m_glesUploadedLights) * sizeof(GLESLight);
+		std::memcpy(m_glesLightData + offset, &m_glesLights[m_glesUploadedLights], bytes);
+		m_glesUniformStream.markWritten(m_glesLightBuffer, m_glesLightOffset + offset, bytes);
+		m_glesUploadedLights = m_glesLights.size();
+	}
+	if(m_glesUploadedLightSets < m_glesLightSets.size()) {
+		const size_t offset = m_glesUploadedLightSets * sizeof(GLESLightSet);
+		const size_t bytes = (m_glesLightSets.size() - m_glesUploadedLightSets) * sizeof(GLESLightSet);
+		std::memcpy(m_glesLightSetData + offset, &m_glesLightSets[m_glesUploadedLightSets], bytes);
+		m_glesUniformStream.markWritten(m_glesLightSetBuffer, m_glesLightSetOffset + offset, bytes);
+		m_glesUploadedLightSets = m_glesLightSets.size();
+	}
 
 }
 
@@ -3206,44 +3106,53 @@ void OpenGLRenderer::drawLitTriangles(const TexturedVertex * vertices, const Tex
 
 		size_t batch = std::min(count, glesLitVertexCapacity);
 		batch -= batch % 3;
-		size_t offset = m_glesLitOffset;
-		if(offset + batch > glesLitVertexCapacity) {
-			offset = 0;
-		}
 
-		// Both streams advance together, so the first vertex of the draw selects both
-		streamGLESVertices(m_glesLitVertices, glesLitVertexCapacity * sizeof(TexturedVertex),
-		                   offset * sizeof(TexturedVertex), vertices, batch * sizeof(TexturedVertex));
-		streamGLESVertices(m_glesLitLighting, glesLitVertexCapacity * sizeof(TexturedVertexLighting),
-		                   offset * sizeof(TexturedVertexLighting), lighting,
-		                   batch * sizeof(TexturedVertexLighting));
+		// Both arrays in the frame's vertex stream, each at a multiple of its vertex size: one first vertex
+		// selects both
+		const size_t lightingStride = sizeof(TexturedVertexLighting);
+		const GLESStreamBuffer::Allocation vertexData = m_glesVertexStream.allocate(batch * sizeof(TexturedVertex),
+		                                                                            sizeof(TexturedVertex));
+		const GLESStreamBuffer::Allocation lightingData = m_glesVertexStream.allocate(batch * lightingStride,
+		                                                                              lightingStride);
+		if(!vertexData.data || !lightingData.data) {
+			break;
+		}
+		std::memcpy(vertexData.data, vertices, batch * sizeof(TexturedVertex));
+		std::memcpy(lightingData.data, lighting, batch * lightingStride);
+		const size_t vertexFirst = vertexData.offset / sizeof(TexturedVertex);
+		const size_t lightingFirst = lightingData.offset / lightingStride;
 
 		m_glesLitDraw = true;
 		beforeDraw<TexturedVertex>();
 		m_glesLitDraw = false;
 
-		if(bindGLESLitVertexLayout(m_glesLitVertices, m_glesLitLighting)) {
-			// OpenGL ES 3.2: the layout's vertex array object holds the formats, both buffers are bound
-		} else if(switchVertexArray(GL_TexturedVertexLit, &m_glesLitVertices, 1, nullptr, lightingAttributes)) {
-			bindBuffer(m_glesLitVertices);
+		// The arrays start where the vertices of this draw do: first 0 for both
+		const size_t vertexOffset = vertexFirst * sizeof(TexturedVertex);
+		const size_t lightingOffset = lightingFirst * lightingStride;
+		if(bindGLESLitVertexLayout(vertexData.buffer, vertexOffset, lightingData.buffer, lightingOffset)) {
+			// The layout's vertex array object holds the formats, both buffers are bound
+		} else {
+			switchVertexArray(GL_TexturedVertexLit, nullptr, 1, nullptr, lightingAttributes);
+			bindBuffer(vertexData.buffer);
 			glVertexAttribPointer(GLESAttributePosition, 4, GL_FLOAT, GL_FALSE, sizeof(TexturedVertex),
-			                      vertexAttributeOffset(nullptr, offsetof(TexturedVertex, p)));
+			                      vertexAttributeOffset(nullptr, vertexOffset + offsetof(TexturedVertex, p)));
 			glVertexAttribPointer(GLESAttributeColor, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(TexturedVertex),
-			                      vertexAttributeOffset(nullptr, offsetof(TexturedVertex, color)));
-			setVertexArrayTexCoord(0, vertexAttributeOffset(nullptr, offsetof(TexturedVertex, uv)),
+			                      vertexAttributeOffset(nullptr, vertexOffset + offsetof(TexturedVertex, color)));
+			setVertexArrayTexCoord(0, vertexAttributeOffset(nullptr, vertexOffset + offsetof(TexturedVertex, uv)),
 			                       sizeof(TexturedVertex));
-			bindBuffer(m_glesLitLighting);
-			glVertexAttribPointer(GLESAttributeNormal, 3, GL_FLOAT, GL_FALSE, sizeof(TexturedVertexLighting),
-			                      vertexAttributeOffset(nullptr, offsetof(TexturedVertexLighting, normal)));
-			glVertexAttribPointer(GLESAttributeWorldPosition, 3, GL_FLOAT, GL_FALSE, sizeof(TexturedVertexLighting),
-			                      vertexAttributeOffset(nullptr, offsetof(TexturedVertexLighting, position)));
-			glVertexAttribIPointer(GLESAttributeLightSet, 1, GL_UNSIGNED_INT, sizeof(TexturedVertexLighting),
-			                       vertexAttributeOffset(nullptr, offsetof(TexturedVertexLighting, lightSet)));
+			bindBuffer(lightingData.buffer);
+			glVertexAttribPointer(GLESAttributeNormal, 3, GL_FLOAT, GL_FALSE, GLsizei(lightingStride),
+			                      vertexAttributeOffset(nullptr, lightingOffset + offsetof(TexturedVertexLighting, normal)));
+			glVertexAttribPointer(GLESAttributeWorldPosition, 3, GL_FLOAT, GL_FALSE, GLsizei(lightingStride),
+			                      vertexAttributeOffset(nullptr, lightingOffset + offsetof(TexturedVertexLighting, position)));
+			glVertexAttribIPointer(GLESAttributeLightSet, 1, GL_UNSIGNED_INT, GLsizei(lightingStride),
+			                       vertexAttributeOffset(nullptr, lightingOffset + offsetof(TexturedVertexLighting, lightSet)));
+			clearVertexArray(nullptr);
 		}
 
-		glDrawArrays(GL_TRIANGLES, GLint(offset), GLsizei(batch));
+		flushGLESStreams();
+		glDrawArrays(GL_TRIANGLES, 0, GLsizei(batch));
 
-		m_glesLitOffset = offset + batch;
 		vertices += batch;
 		lighting += batch;
 		count -= batch;
@@ -3281,6 +3190,17 @@ void OpenGLRenderer::beginFrame() {
 	m_glesPassStarted = false;
 	m_glesPassCleared = 0;
 
+	// The streams' slots of this frame (their fences from four frames ago); the light blocks and the index ranges
+	// of the last frame are not written into again
+	m_glesVertexStream.beginFrame(m_glesFrame);
+	m_glesIndexStream.beginFrame(m_glesFrame);
+	m_glesUniformStream.beginFrame(m_glesFrame);
+	m_glesLightData = nullptr;
+	m_glesLightSetData = nullptr;
+	m_glesUploadedLights = 0;
+	m_glesUploadedLightSets = 0;
+	m_glesIndexRanges.clear();
+
 	// Binds the framebuffer for this frame. Its previous contents stay valid until the
 	// first draw or clear, for snapshots taken between frames.
 	updateMultisampleFramebuffer();
@@ -3296,6 +3216,11 @@ void OpenGLRenderer::endFrame() {
 	} else {
 		invalidateAttachments(true, false, true);
 	}
+
+	// A fence behind the frame's slots
+	m_glesVertexStream.endFrame();
+	m_glesIndexStream.endFrame();
+	m_glesUniformStream.endFrame();
 
 #ifdef ANDROID
 	trimTextureUploadMemoryIfIdle();

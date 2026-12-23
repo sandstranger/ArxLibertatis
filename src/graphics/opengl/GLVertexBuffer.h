@@ -95,8 +95,8 @@ void destroyGLESVertexLayouts();
  *         is bound then, for switchVertexArray() and the attribute pointers
  */
 bool bindGLESVertexLayout(int type, const void * vertices);
-//! The same for drawLitTriangles(): the vertices and their lighting from two buffers
-bool bindGLESLitVertexLayout(GLuint vertices, GLuint lighting);
+//! The same for drawLitTriangles(): the vertices and their lighting from two buffers, each at its byte offset
+bool bindGLESLitVertexLayout(GLuint vertices, size_t verticesOffset, GLuint lighting, size_t lightingOffset);
 #endif
 void setVertexArrayTexCoord(int index, const void * coord, size_t stride);
 /*!
@@ -246,13 +246,16 @@ public:
 		arx_assert(offset + count <= capacity());
 		
 		m_renderer->beforeDraw<Vertex>();
-		
+
 		bindBuffer(m_buffer);
-		
+
 		setVertexArray<Vertex>(m_renderer, nullptr, this);
-		
+
+#ifdef ANDROID
+		m_renderer->flushGLESStreams();
+#endif
 		glDrawArrays(arxToGlPrimitiveType[primitive], m_offset + offset, count);
-		
+
 	}
 	
 	void drawIndexed(Renderer::Primitive primitive, size_t count, size_t offset,
@@ -269,20 +272,11 @@ public:
 		bindBuffer(m_buffer);
 		
 #ifdef ANDROID
-		// The vertex array first: the index buffer binding belongs to the vertex array object
-		if(m_renderer->hasDrawElementsBaseVertex()) {
-			// Keep the attribute pointers at the start of the buffer and let the
-			// base-vertex draw (OpenGL ES 3.2) apply the offset.
-			setVertexArray<Vertex>(m_renderer, nullptr, this);
-			const void * indexData = m_renderer->streamIndices(indices, nbindices);
-			m_renderer->drawIndexedElements(primitive, indexData, nbindices, offset, count);
-		} else {
-			// No base-vertex draws: move the attribute pointers to the offset instead.
-			const Vertex * baseVertices = reinterpret_cast<const Vertex *>(offset * sizeof(Vertex));
-			setVertexArray<Vertex>(m_renderer, baseVertices, this);
-			const void * indexData = m_renderer->streamIndices(indices, nbindices);
-			m_renderer->drawIndexedElements(primitive, indexData, nbindices, 0, count);
-		}
+		// The vertex array first: the index buffer binding belongs to the vertex array object. The attribute
+		// pointers stay at the start of the buffer, the base vertex draw (OpenGL ES 3.2) applies the offset.
+		setVertexArray<Vertex>(m_renderer, nullptr, this);
+		const void * indexData = m_renderer->streamIndices(indices, nbindices);
+		m_renderer->drawIndexedElements(primitive, indexData, nbindices, offset, count);
 #else
 		setVertexArray<Vertex>(m_renderer, nullptr, this);
 		GLenum mode = arxToGlPrimitiveType[primitive];
@@ -441,17 +435,7 @@ public:
 	{ }
 	
 	void setData(const Vertex * vertices, size_t count, size_t offset, BufferFlags flags) override {
-	
-#ifdef ANDROID
-		if(drawsFromClientMemory()) {
-			m_shadow.resize(capacity());
-			if(count != 0) {
-				std::memcpy(m_shadow.data() + offset, vertices, count * sizeof(Vertex));
-			}
-			return;
-		}
-#endif
-		
+
 		if(m_usage == Renderer::Dynamic) {
 			m_shadow.resize(capacity());
 			std::memcpy(m_shadow.data() + offset, vertices, count * sizeof(Vertex));
@@ -474,71 +458,11 @@ public:
 	}
 	
 	void unlock() override {
-#ifdef ANDROID
-		if(drawsFromClientMemory()) {
-			return;
-		}
-#endif
 		Base::setData(m_shadow.data() + m_lockedOffset, m_lockedCount, m_lockedOffset, m_lockedFlags);
 	}
-	
-#ifdef ANDROID
-	
-	/*
-	 * Without buffer mapping (OpenGL ES 2.0 drivers lacking GL_EXT_map_buffer_range)
-	 * streamed vertices are drawn straight from client memory. The driver copies them
-	 * into fresh memory for every draw, whereas glBufferSubData() on a buffer that
-	 * queued draws still read would make it copy the whole buffer or wait for the GPU.
-	 */
-	 
-	void draw(Renderer::Primitive primitive, size_t count, size_t offset) const override {
-		
-		if(!drawsFromClientMemory()) {
-			Base::draw(primitive, count, offset);
-			return;
-		}
-		
-		arx_assert(offset < capacity());
-		arx_assert(offset + count <= capacity());
-		
-		m_renderer->template beforeDraw<Vertex>();
-		m_shadow.resize(capacity());
-		bindBuffer(GL_NONE);
-		setVertexArray<Vertex>(m_renderer, m_shadow.data(), this);
-		glDrawArrays(arxToGlPrimitiveType[primitive], GLint(offset), GLsizei(count));
-		
-	}
-	
-	void drawIndexed(Renderer::Primitive primitive, size_t count, size_t offset,
-	                 const unsigned short * indices, size_t nbindices) const override {
-	                 
-		if(!drawsFromClientMemory()) {
-			Base::drawIndexed(primitive, count, offset, indices, nbindices);
-			return;
-		}
-		
-		arx_assert(offset < capacity());
-		arx_assert(offset + count <= capacity());
-		arx_assert(indices != nullptr);
-		
-		m_renderer->template beforeDraw<Vertex>();
-		m_shadow.resize(capacity());
-		bindBuffer(GL_NONE);
-		setVertexArray<Vertex>(m_renderer, m_shadow.data() + offset, this);
-		const void * indexData = m_renderer->streamIndices(indices, nbindices);
-		m_renderer->drawIndexedElements(primitive, indexData, nbindices, 0, count);
-		
-	}
-	
-#endif
 
 protected:
 
-#ifdef ANDROID
-	bool drawsFromClientMemory() const { return m_usage == Renderer::Stream; }
-	using Base::m_renderer;
-#endif
-	
 	using Base::m_usage;
 	using Base::m_initialized;
 	
@@ -578,7 +502,9 @@ public:
 		}
 		
 #ifdef ANDROID
-		void * buf = glMapBufferOES(GL_ARRAY_BUFFER, GL_WRITE_ONLY_OES);
+		// (never made on Android: a synchronous map of the whole buffer)
+		void * buf = nullptr;
+		arx_unreachable();
 #else
 		void * buf = glMapBuffer(GL_ARRAY_BUFFER, GL_WRITE_ONLY);
 #endif
@@ -594,11 +520,7 @@ public:
 		
 		bindBuffer(m_buffer);
 		
-#ifdef ANDROID
-		GLboolean ret = glUnmapBufferOES(GL_ARRAY_BUFFER);
-#else
 		GLboolean ret = glUnmapBuffer(GL_ARRAY_BUFFER);
-#endif
 		if(ret == GL_FALSE) {
 			LogWarning << "Vertex buffer invalidated";
 		}
@@ -617,7 +539,217 @@ protected:
 #ifdef ANDROID
 
 /*!
- * Vertex buffer for OpenGL ES 3.0 or GL_EXT_map_buffer_range (native drivers and ANGLE).
+ * Vertex buffer that keeps its contents (the rooms: written once, then the vertices of water, lava and polygons lit
+ * on the CPU every frame), with GL_EXT_buffer_storage: mapped once, persistently, for explicit flushes, never
+ * coherent. lock() and setData() write straight into the mapping, unlock() and setData() flush what they wrote with
+ * glFlushMappedBufferRange(). No map, unmap, orphaning or ghosting per frame.
+ *
+ * Like the unsynchronized maps the game asks for (NoOverwrite), the vertices rewritten every frame are not fenced: a
+ * frame still in flight may read the colors and texture coordinates of the next one, never a buffer being replaced.
+ */
+template <class Vertex>
+class GLESPersistentVertexBuffer final : public BaseGLVertexBuffer<Vertex> {
+
+	typedef BaseGLVertexBuffer<Vertex> Base;
+
+public:
+
+	using Base::capacity;
+
+	GLESPersistentVertexBuffer(const GLESPersistentVertexBuffer &) = delete;
+	GLESPersistentVertexBuffer & operator=(const GLESPersistentVertexBuffer &) = delete;
+
+	GLESPersistentVertexBuffer(OpenGLRenderer * renderer, size_t size, Renderer::BufferUsage usage)
+		: Base(renderer, size, usage)
+		, m_mapping(nullptr)
+		, m_lockedOffset(0)
+		, m_lockedCount(0)
+	{
+		bindBuffer(m_buffer);
+		const GLsizeiptr bytes = GLsizeiptr(capacity() * sizeof(Vertex));
+		glBufferStorageEXT(GL_ARRAY_BUFFER, bytes, nullptr, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT);
+		m_mapping = static_cast<Vertex *>(glMapBufferRange(GL_ARRAY_BUFFER, 0, bytes, GL_MAP_WRITE_BIT
+		                                                   | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_FLUSH_EXPLICIT_BIT));
+	}
+
+	//! false: no persistent mapping, the renderer makes a GLESMapRangeVertexBuffer instead
+	bool mapped() const { return m_mapping != nullptr; }
+
+	void setData(const Vertex * vertices, size_t count, size_t offset, BufferFlags flags) override {
+		ARX_UNUSED(flags);
+		arx_assert(offset < capacity());
+		arx_assert(offset + count <= capacity());
+		if(count == 0) {
+			return;
+		}
+		std::memcpy(m_mapping + offset, vertices, count * sizeof(Vertex));
+		flushRange(offset, count);
+	}
+
+	Vertex * lock(BufferFlags flags, size_t offset, size_t count) override {
+		ARX_UNUSED(flags);
+		arx_assert(offset < capacity());
+		m_lockedOffset = offset;
+		m_lockedCount = std::min(count, capacity() - offset);
+		return m_mapping + offset;
+	}
+
+	void unlock() override {
+		if(m_lockedCount != 0) {
+			flushRange(m_lockedOffset, m_lockedCount);
+			m_lockedCount = 0;
+		}
+	}
+
+	// (deleting the buffer unmaps it)
+
+private:
+
+	void flushRange(size_t offset, size_t count) {
+		bindBuffer(m_buffer);
+		glFlushMappedBufferRange(GL_ARRAY_BUFFER, GLintptr(offset * sizeof(Vertex)), GLsizeiptr(count * sizeof(Vertex)));
+	}
+
+	using Base::m_buffer;
+
+	Vertex * m_mapping;
+	size_t m_lockedOffset;
+	size_t m_lockedCount;
+
+};
+
+/*!
+ * Streamed vertex buffer (CircularVertexBuffer: effects, particles, the interface): its vertices live in the
+ * renderer's vertex stream (GLESStreamBuffer), in the frame they are written. DiscardBuffer, or the first write of a
+ * frame, reserves the whole capacity in the frame's slot (a draw may span several locks: Scene.cpp); the writes go
+ * straight into it at their offsets and only what they wrote is flushed. The
+ * reservation starts at a multiple of the vertex size: draws give its first vertex as their first or base vertex, the
+ * vertex array object keeps the stream bound at 0. The stream's fences keep it from the GPU, not orphaning.
+ */
+template <class Vertex>
+class GLESStreamVertexBuffer final : public VertexBuffer<Vertex> {
+
+	typedef VertexBuffer<Vertex> Base;
+
+public:
+
+	using Base::capacity;
+
+	GLESStreamVertexBuffer(const GLESStreamVertexBuffer &) = delete;
+	GLESStreamVertexBuffer & operator=(const GLESStreamVertexBuffer &) = delete;
+
+	GLESStreamVertexBuffer(OpenGLRenderer * renderer, size_t size)
+		: Base(size)
+		, m_renderer(renderer)
+	{ }
+
+	void setData(const Vertex * vertices, size_t count, size_t offset, BufferFlags flags) override {
+		arx_assert(offset + count <= capacity());
+		if(Vertex * destination = reserve(flags)) {
+			if(count != 0) {
+				std::memcpy(destination + offset, vertices, count * sizeof(Vertex));
+				written(offset, count);
+			}
+		}
+	}
+	
+	Vertex * lock(BufferFlags flags, size_t offset, size_t count) override {
+		arx_assert(offset < capacity());
+		Vertex * destination = reserve(flags);
+		if(!destination) {
+			return nullptr;
+		}
+		m_lockedOffset = offset;
+		m_lockedCount = std::min(count, capacity() - offset);
+		return destination + offset;
+	}
+	
+	void unlock() override {
+		if(m_lockedCount != 0) {
+			written(m_lockedOffset, m_lockedCount);
+			m_lockedCount = 0;
+		}
+	}
+
+	void draw(Renderer::Primitive primitive, size_t count, size_t offset) const override {
+
+		arx_assert(offset + count <= capacity());
+		if(!m_data) {
+			return;
+		}
+
+		m_renderer->beforeDraw<Vertex>();
+		bindBuffer(m_buffer);
+		setVertexArray<Vertex>(m_renderer, nullptr, this);
+		m_renderer->flushGLESStreams();
+		glDrawArrays(arxToGlPrimitiveType[primitive], GLint(m_first + offset), GLsizei(count));
+
+	}
+
+	void drawIndexed(Renderer::Primitive primitive, size_t count, size_t offset,
+	                 const unsigned short * indices, size_t nbindices) const override {
+
+		arx_assert(offset + count <= capacity());
+		arx_assert(indices != nullptr);
+		if(!m_data) {
+			return;
+		}
+
+		m_renderer->beforeDraw<Vertex>();
+		bindBuffer(m_buffer);
+		// The vertex array first: the index buffer binding belongs to the vertex array object
+		setVertexArray<Vertex>(m_renderer, nullptr, this);
+		const void * indexData = m_renderer->streamIndices(indices, nbindices);
+		m_renderer->drawIndexedElements(primitive, indexData, nbindices, m_first + offset, count);
+
+	}
+
+	~GLESStreamVertexBuffer() override {
+		clearVertexArray(this);
+	}
+
+private:
+
+	void written(size_t offset, size_t count) {
+		m_renderer->glesVertexStream().markWritten(m_buffer, (m_first + offset) * sizeof(Vertex), count * sizeof(Vertex));
+	}
+	
+	//! The frame's reservation: a new one for DiscardBuffer and in every new frame (the old one is the GPU's)
+	Vertex * reserve(BufferFlags flags) {
+		const u64 frame = m_renderer->glesFrame();
+		if(m_data && !(flags & DiscardBuffer) && m_frame == frame) {
+			return m_data;
+		}
+		GLESStreamBuffer & stream = m_renderer->glesVertexStream();
+		const GLESStreamBuffer::Allocation allocation = stream.allocate(capacity() * sizeof(Vertex), sizeof(Vertex),
+		                                                                false);
+		if(!allocation.data) {
+			m_data = nullptr;
+			return nullptr;
+		}
+		if(allocation.buffer != m_buffer) {
+			// The attribute pointers of vertex array object 0 point into the old buffer
+			clearVertexArray(this);
+		}
+		m_data = static_cast<Vertex *>(allocation.data);
+		m_buffer = allocation.buffer;
+		m_first = allocation.offset / sizeof(Vertex);
+		m_frame = frame;
+		return m_data;
+	}
+
+	OpenGLRenderer * m_renderer;
+	Vertex * m_data = nullptr;
+	GLuint m_buffer = GL_NONE;
+	size_t m_first = 0;
+	u64 m_frame = ~u64(0);
+	size_t m_lockedOffset = 0;
+	size_t m_lockedCount = 0;
+
+};
+
+/*!
+ * Vertex buffer for OpenGL ES 3.0 without GL_EXT_buffer_storage (native drivers and ANGLE).
  *
  * A range that draws already queued in this or the previous frames may still read
  * is never rewritten with glBufferSubData() or a synchronized map: ANGLE's Vulkan

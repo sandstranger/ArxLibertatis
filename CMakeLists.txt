@@ -356,7 +356,8 @@ if(CMAKE_VERSION VERSION_LESS 3.24)
 endif()
 if(MSVC)
 	add_definitions(-DZLIB_WINAPI)
-else()
+elseif(NOT ANDROID)
+	# (Android: the app's zlib-ng target, built with the engine: nothing to link against at configure time)
 	check_link_library(ZLIB ZLIB_LIBRARIES)
 endif()
 include_directories(SYSTEM ${ZLIB_INCLUDE_DIRS})
@@ -1146,6 +1147,7 @@ set(GRAPHICS_SOURCES
 
 set(GRAPHICS_OPENGL_SOURCES
 	src/graphics/opengl/GLDebug.cpp
+	src/graphics/opengl/GLESStreamBuffer.cpp
 	src/graphics/opengl/GLPassTrace.cpp
 	src/graphics/opengl/GLTexture.cpp
 	src/graphics/opengl/GLTextureStage.cpp

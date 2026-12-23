@@ -214,7 +214,7 @@ bool bindGLESVertexLayout(int type, const void * vertices) {
 	return true;
 }
 
-bool bindGLESLitVertexLayout(GLuint vertices, GLuint lighting) {
+bool bindGLESLitVertexLayout(GLuint vertices, size_t verticesOffset, GLuint lighting, size_t lightingOffset) {
 	if(!glesVertexLayouts || vertices == GL_NONE || lighting == GL_NONE) {
 		bindGLESVertexArray(GL_NoArray);
 		return false;
@@ -223,8 +223,8 @@ bool bindGLESLitVertexLayout(GLuint vertices, GLuint lighting) {
 		return false;
 	}
 	GLESVertexLayout & layout = glesLayouts[GL_TexturedVertexLit];
-	bindGLESVertexBuffer(layout, 0, vertices, 0, sizeof(TexturedVertex));
-	bindGLESVertexBuffer(layout, 1, lighting, 0, sizeof(TexturedVertexLighting));
+	bindGLESVertexBuffer(layout, 0, vertices, GLintptr(verticesOffset), sizeof(TexturedVertex));
+	bindGLESVertexBuffer(layout, 1, lighting, GLintptr(lightingOffset), sizeof(TexturedVertexLighting));
 	return true;
 }
 

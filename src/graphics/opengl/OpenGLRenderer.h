@@ -29,6 +29,9 @@
 #include "graphics/Renderer.h"
 #include "graphics/opengl/GLTexture.h"
 #include "graphics/opengl/OpenGLUtil.h"
+#ifdef ANDROID
+#include "graphics/opengl/GLESStreamBuffer.h"
+#endif
 #include "math/Rectangle.h"
 #include "platform/Platform.h"
 
@@ -90,13 +93,23 @@ public:
 	                 unsigned short * indices, size_t nindices) override;
 #ifdef ANDROID
 	/*!
-	 * Copy indices for one draw into the streaming element array buffer.
+	 * Copy indices for one draw into the index stream and bind it.
 	 *
 	 * \return the value to pass as the indices pointer of the draw call: an offset into
-	 *         the bound element array buffer, or the client pointer itself when buffer
-	 *         mapping is not available (the element array buffer is unbound then).
+	 *         the bound element array buffer
 	 */
 	const void * streamIndices(const unsigned short * indices, size_t count);
+
+	//! The vertex stream of the frame (see GLESStreamBuffer): the streamed vertex buffers write into it
+	GLESStreamBuffer & glesVertexStream() { return m_glesVertexStream; }
+	//! Frames since the context was made: data in a stream is valid in its frame only
+	u64 glesFrame() const { return m_glesFrame; }
+	//! What the streams got since the last draw made visible to the next one: right before every draw call
+	void flushGLESStreams() {
+		m_glesVertexStream.flush();
+		m_glesIndexStream.flush();
+		m_glesUniformStream.flush();
+	}
 
 	/*!
 	 * Issue an indexed draw with indices returned by streamIndices().
@@ -267,7 +280,8 @@ private:
 	bool createGLESLightingBuffers();
 	void shutdownGLESLighting();
 	void uploadGLESLighting();
-	void streamGLESVertices(GLuint buffer, size_t bufferSize, size_t offset, const void * data, size_t size);
+	bool createGLESStreams();
+	void destroyGLESStreams();
 
 	// Tile-based render pass management (see beginFrame()/endFrame())
 	void startRenderPass();
@@ -369,25 +383,22 @@ private:
 	bool m_hasInvalidateFramebuffer = false;
 	bool m_glesBlendEnabled = false;
 	
-	// Streaming element array buffer (written with unsynchronized maps, orphaned on wrap)
-	GLuint m_glesIndexBuffer = 0;
-	size_t m_glesIndexBufferCapacity = 0;
-	size_t m_glesIndexBufferOffset = 0;
-	
-	//! Where uploadIndexRanges() put a range in m_glesBatchIndexBuffer
+	/*
+	 * The data of the frame's draws (see GLESStreamBuffer): vertices of drawIndexed(), drawLitTriangles() and the
+	 * streamed vertex buffers, indices, the light uniform blocks
+	 */
+	GLESStreamBuffer m_glesVertexStream;
+	GLESStreamBuffer m_glesIndexStream;
+	GLESStreamBuffer m_glesUniformStream;
+
+	//! Where uploadIndexRanges() put a range in the index stream
 	struct GLESIndexRange {
 		size_t count;
-		size_t offset; //!< in bytes
+		size_t offset; //!< in bytes, from the start of the upload
 	};
-	
-	// Element array buffer for uploadIndexRanges(), respecified with every upload
-	GLuint m_glesBatchIndexBuffer = 0;
 	std::unordered_map<const unsigned short *, GLESIndexRange> m_glesIndexRanges;
-	std::vector<unsigned short> m_glesBatchIndices; //!< Staging copy without buffer mapping
-	
-	// Streaming vertex buffer for drawIndexed() with client vertices
-	std::unique_ptr<VertexBuffer<TexturedVertex>> m_glesImmediateVertices;
-	size_t m_glesImmediateVertexOffset = 0;
+	GLuint m_glesIndexRangesBuffer = 0;
+	size_t m_glesIndexRangesOffset = 0;
 	
 	/*
 	 * Render pass state for the current frame: which attachments the frame cleared
@@ -435,8 +446,8 @@ private:
 	/*
 	 * Dynamic lighting in the vertex shader, see docs/gles3-gpu-lighting.md
 	 *
-	 * Light sets are appended to the ArxLights and ArxLightSets uniform buffers until
-	 * resetGPULightSets(), which orphans them for the next uploads.
+	 * Light sets are appended to the ArxLights and ArxLightSets uniform blocks until resetGPULightSets(): the
+	 * blocks are a reservation in the uniform stream, made by the first upload of a scene (and of a frame).
 	 */
 	
 	//! std140 layout of ArxLight
@@ -463,9 +474,13 @@ private:
 	std::unordered_map<const void *, u32> m_glesLightKeys;
 	size_t m_glesUploadedLights = 0;
 	size_t m_glesUploadedLightSets = 0;
-	bool m_glesOrphanLightBuffers = true;
-	GLuint m_glesLightBuffer = 0;
-	GLuint m_glesLightSetBuffer = 0;
+	//! The blocks of the current scene in the uniform stream (bound with glBindBufferRange()); null: none yet
+	char * m_glesLightData = nullptr;
+	char * m_glesLightSetData = nullptr;
+	GLuint m_glesLightBuffer = GL_NONE;
+	size_t m_glesLightOffset = 0;
+	GLuint m_glesLightSetBuffer = GL_NONE;
+	size_t m_glesLightSetOffset = 0;
 	size_t m_glesLightBufferSize = 0;
 	size_t m_glesLightSetBufferSize = 0;
 	
@@ -475,11 +490,6 @@ private:
 	u32 m_glesLightSetAttribute = InvalidGPULightSet;
 	//! drawLitTriangles() is drawing
 	bool m_glesLitDraw = false;
-	
-	// Streaming vertex buffers for drawLitTriangles(), written in lockstep
-	GLuint m_glesLitVertices = 0;
-	GLuint m_glesLitLighting = 0;
-	size_t m_glesLitOffset = 0;
 #endif
 	
 };
