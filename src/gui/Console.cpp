@@ -35,6 +35,9 @@
 #include "graphics/Draw.h"
 #include "graphics/DrawLine.h"
 #include "graphics/font/Font.h"
+#ifdef ANDROID
+#include "graphics/opengl/GLPassTrace.h"
+#endif
 #include "gui/Interface.h"
 #include "gui/Text.h"
 #include "input/Input.h"
@@ -411,6 +414,13 @@ void ScriptConsole::execute() {
 	}
 	
 	ARX_LOG(Logger::Console) << "> " << text();
+	
+#ifdef ANDROID
+	// the pass tracer's settings (passtrace N, passtrace_angle 0|1, anglecounters N) are no script
+	if(gl_passtrace::consoleCommand(text())) {
+		return;
+	}
+#endif
 	
 	Entity * entity = contextEntity();
 	if(!entity) {

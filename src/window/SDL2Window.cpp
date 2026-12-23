@@ -64,6 +64,7 @@
 
 #ifdef ANDROID
 #include "glad.h"
+#include "graphics/opengl/GLPassTrace.h"
 #endif
 
 #ifdef ANDROID
@@ -382,6 +383,8 @@ int SDL2Window::createWindowAndGLContext(const char * profile) {
             }
             continue;
         }
+        // passtrace: the hooks of a trace that is on go into the new context's entry points
+        gl_passtrace::contextReady();
 #endif
         
 		// Verify that the MSAA setting matches what was requested
@@ -1085,6 +1088,8 @@ void SDL2Window::showFrame() {
 	if(rendering) {
 		m_renderer->endFrame();
 	}
+	// passtrace: the frame's last pass ends here, right before the swap
+	gl_passtrace::endFrame();
 	if(!SwappySwapBuffers()) {
 		SDL_GL_SwapWindow(m_window);
 	}
