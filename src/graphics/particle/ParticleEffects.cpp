@@ -75,6 +75,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "graphics/effects/Decal.h"
 #include "graphics/effects/SpellEffects.h"
 #include "graphics/particle/MagicFlare.h"
+#include "graphics/particle/ParticleParams.h"
 #include "graphics/particle/ParticleTextures.h"
 
 #include "input/Input.h"
@@ -509,6 +510,15 @@ PARTICLE_DEF * createParticle(bool allocateWhilePaused) {
 		return nullptr;
 	}
 	
+	// Fewer particles (see g_particleCountDivisor): of the requests, 1 / divisor are made, spread evenly (2 of 3).
+	// The callers take a null particle as they do when the pool is full.
+	static float budget = 0.f;
+	budget += 1.f / g_particleCountDivisor;
+	if(budget < 1.f) {
+		return nullptr;
+	}
+	budget -= 1.f;
+		
 	for(size_t i = 0; i < MAX_PARTICLES; i++) {
 		
 		PARTICLE_DEF * pd = &g_particles[i];

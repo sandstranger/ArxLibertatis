@@ -46,6 +46,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <iomanip>
 
@@ -113,6 +114,14 @@ void ParticleSystem::SetParams(const ParticleParams & params) {
 	
 	m_parameters = params;
 	
+	// Fewer particles (see g_particleCountDivisor), a system that has any keeps one at least
+	if(m_parameters.m_nbMax > 0) {
+		m_parameters.m_nbMax = std::max(1, int(std::lround(float(m_parameters.m_nbMax) / g_particleCountDivisor)));
+	}
+	if(m_parameters.m_freq > 0) {
+		m_parameters.m_freq = std::max(1, int(std::lround(float(m_parameters.m_freq) / g_particleCountDivisor)));
+	}
+		
 	m_parameters.m_direction = glm::normalize(m_parameters.m_direction);
 	Vec3f eVect(m_parameters.m_direction.x, -m_parameters.m_direction.y, m_parameters.m_direction.z);
 	GenerateMatrixUsingVector(eMat, eVect, 0);

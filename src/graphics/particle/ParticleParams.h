@@ -49,6 +49,14 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "math/Vector.h"
 
 
+/*!
+ * Tile based GPUs: every effect makes its particles divided by this (like Doom 3's particle stages divided by 1.75).
+ * The particles are blended layers that a tiler shades and blends whole, an explosion around the player alone
+ * makes 120 of them over the screen. Taken at the two places particles are made: createParticle() makes 2 of each
+ * 3 asked for, ParticleSystem::SetParams() divides a system's count and rate.
+ */
+constexpr float g_particleCountDivisor = 1.5f;
+
 enum ParticleSpawnFlag {
 	PARTICLE_CIRCULAR = 1 << 0,
 	PARTICLE_BORDER   = 1 << 1
