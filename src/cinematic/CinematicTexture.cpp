@@ -217,6 +217,8 @@ void CinematicGrid::FreeGrille() {
 	m_vertexs.clear();
 	m_uvs.clear();
 	m_inds.clear();
+	m_localInds.clear();
+	m_localIndsMade = false;
 	
 	for(const C_INDEXED & mat : m_mats) {
 		delete mat.tex;
@@ -278,6 +280,38 @@ void CinematicGrid::AddQuadUVs(Vec2i depc, Vec2i tc, Vec2i bitmappos, Vec2i bitm
 
 		depc.y++;
 	}
+}
+
+const std::vector<unsigned short> & CinematicGrid::localIndices() {
+	
+	if(m_localIndsMade) {
+		return m_localInds;
+	}
+	m_localIndsMade = true;
+	
+	const unsigned short * global = &m_inds.data()->i1;
+	m_localInds.assign(m_inds.size() * 3, 0);
+	std::vector<int> local(m_nbvertexs, -1);
+	const C_UV * uvs = m_uvs.data();
+	for(const C_INDEXED & mat : m_mats) {
+		for(int k = 0; k < mat.nbvertexs; k++) {
+			local[size_t(uvs[k].indvertex)] = k;
+		}
+		for(int i = mat.startind; i < mat.startind + mat.nbind; i++) {
+			int index = local[global[i]];
+			if(index < 0) {
+				m_localInds.clear();
+				return m_localInds;
+			}
+			m_localInds[size_t(i)] = util::to<unsigned short>(index);
+		}
+		for(int k = 0; k < mat.nbvertexs; k++) {
+			local[size_t(uvs[k].indvertex)] = -1;
+		}
+		uvs += mat.nbvertexs;
+	}
+	
+	return m_localInds;
 }
 
 void CinematicGrid::ReajustUV() {

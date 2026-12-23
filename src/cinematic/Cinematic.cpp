@@ -45,6 +45,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 #include <cmath>
 #include <algorithm>
+#include <vector>
 
 #include "cinematic/CinematicKeyframer.h"
 
@@ -201,12 +202,21 @@ void DrawGrille(CinematicBitmap * bitmap, Color col, int fx, CinematicLight * li
 		fo.bottom *= fade_witdh;
 	}
 	
+	/*
+	 * Each material (a texture tile of the bitmap) is drawn with its own vertices, not the whole grid's: they are
+	 * what its indices use (the grid's vertices at the tiles' edges take each tile's UV in turn). The whole grid
+	 * went into the stream for every tile, 68 times a frame for the introduction: 3.4 MB a frame.
+	 */
+	const std::vector<unsigned short> & localIndices = grille->localIndices();
+	static std::vector<TexturedVertex> s_tileVertices;
+	
 	C_UV * uvs = grille->m_uvs.data();
 	for(const C_INDEXED & mat : grille->m_mats) {
 		
 		arx_assert(mat.tex);
 		GRenderer->SetTexture(0, mat.tex);
 		
+		const C_UV * tileUVs = uvs;
 		int nb2 = mat.nbvertexs;
 		while(nb2--) {
 			AllTLVertex[uvs->indvertex].uv = uvs->uv;
@@ -244,8 +254,19 @@ void DrawGrille(CinematicBitmap * bitmap, Color col, int fx, CinematicLight * li
 			uvs++;
 		}
 		
-		GRenderer->drawIndexed(Renderer::TriangleList, AllTLVertex, grille->m_nbvertexs,
-		                       &grille->m_inds.data()->i1 + mat.startind, mat.nbind);
+		if(localIndices.empty()) {
+			GRenderer->drawIndexed(Renderer::TriangleList, AllTLVertex, grille->m_nbvertexs,
+			                       &grille->m_inds.data()->i1 + mat.startind, mat.nbind);
+			continue;
+		}
+		
+		// The vertices as they are now, after this tile's UVs and fades: what the whole grid had for its indices
+		s_tileVertices.resize(size_t(mat.nbvertexs));
+		for(int k = 0; k < mat.nbvertexs; k++) {
+			s_tileVertices[size_t(k)] = AllTLVertex[tileUVs[k].indvertex];
+		}
+		GRenderer->drawIndexed(Renderer::TriangleList, s_tileVertices.data(), s_tileVertices.size(),
+		                       const_cast<unsigned short *>(localIndices.data()) + mat.startind, mat.nbind);
 	}
 	
 }

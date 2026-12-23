@@ -102,6 +102,8 @@ struct CinematicGrid {
 	std::vector<C_UV> m_uvs;
 	std::vector<C_IND> m_inds;
 	std::vector<C_INDEXED> m_mats;
+	std::vector<unsigned short> m_localInds;
+	bool m_localIndsMade = false;
 	Vec2i m_count;
 	int m_scale;
 	
@@ -117,6 +119,13 @@ struct CinematicGrid {
 	void AddQuadUVs(Vec2i depc, Vec2i tc, Vec2i bitmappos, Vec2i bitmapw, Texture * tex);
 	void ReajustUV();
 	
+	/*!
+	 * The indices of each material into its own vertices (its m_uvs entries, in order), at the places m_inds has
+	 * them: a material's draw takes only its vertices, not the whole grid's (made at the first call; empty when a
+	 * material uses a vertex it has no UV for).
+	 */
+	const std::vector<unsigned short> & localIndices();
+		
 private:
 	
 	void GetIndNumCube(int cx, int cy, int * i1, int * i2, int * i3, int * i4) const;
