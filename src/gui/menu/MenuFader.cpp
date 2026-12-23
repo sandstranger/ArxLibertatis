@@ -39,9 +39,16 @@ void MenuFader_reset() {
 
 static void FadeInOut(float _fVal) {
 	
+	// The framebuffer times (1 - the color): black, the fade over (every menu frame after it), keeps it as it is,
+	// no full-screen layer then
+	const Color gray = Color::gray(_fVal);
+	if(gray.r == 0 && gray.g == 0 && gray.b == 0) {
+		return;
+	}
+	
 	TexturedVertex vertices[4];
 	
-	ColorRGBA iColor = Color::gray(_fVal).toRGB();
+	ColorRGBA iColor = gray.toRGB();
 	
 	vertices[0].p = Vec3f(0.f);
 	vertices[0].w = 1.f;
