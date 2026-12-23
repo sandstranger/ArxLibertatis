@@ -272,8 +272,9 @@ void ARX_Menu_FrameRendered() {
 		return;
 	}
 	
-	// The frame Escape was pressed in shows the game: it is still in the framebuffer
-	GRenderer->getSnapshot(savegame_thumbnail, config.interface.thumbnailSize.x, config.interface.thumbnailSize.y);
+	// The frame Escape was pressed in shows the game: it is still in the framebuffer. Taken without waiting for the
+	// GPU, a save waits for it (SaveGameList::save())
+	GRenderer->requestSnapshot(savegame_thumbnail, config.interface.thumbnailSize.x, config.interface.thumbnailSize.y);
 	
 	g_gameTime.pause(GameTime::PauseMenu);
 	

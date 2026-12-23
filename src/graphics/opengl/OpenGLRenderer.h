@@ -140,6 +140,10 @@ public:
 
 	bool getSnapshot(Image & image) override;
 	bool getSnapshot(Image & image, size_t width, size_t height) override;
+#ifdef ANDROID
+	void requestSnapshot(Image & image, size_t width, size_t height) override;
+	void finishSnapshot() override;
+#endif
 
 	GLTextureStage * GetTextureStage(size_t textureStage) {
 		return reinterpret_cast<GLTextureStage *>(Renderer::GetTextureStage(textureStage));
@@ -292,6 +296,11 @@ private:
 	void resolveMultisampleFramebuffer();
 	bool blitMultisampleColor();
 	void copyMultisampleColor();
+	
+	// Snapshots read back into a pixel pack buffer (see requestSnapshot())
+	bool readSnapshot(Image & image, size_t width, size_t height);
+	void completeSnapshot(bool wait);
+	void destroySnapshot();
 
 	/*!
 	 * One linked program per shader variant.
@@ -421,6 +430,13 @@ private:
 	bool m_glesMSAAFailed = false;
 	//! The window surface's own samples (multisampled EGL window: MSAA without a render target), 0 none
 	GLint m_glesWindowSamples = 0;
+	
+	// A snapshot on its way back: the frame in a pixel pack buffer, the image to write it into
+	GLuint m_snapshotBuffer = 0;
+	GLsync m_snapshotFence = nullptr;
+	Vec2i m_snapshotFrameSize = Vec2i(0);
+	Image * m_snapshotImage = nullptr;
+	Vec2i m_snapshotImageSize = Vec2i(0);
 	
 	// Single-sampled framebuffer around m_glesMSAAColor, blitted into the window (no storage)
 	GLuint m_glesMSAAResolveFramebuffer = 0;

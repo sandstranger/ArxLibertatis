@@ -25,6 +25,7 @@
 #include <algorithm>
 
 #include "core/Config.h"
+#include "graphics/Renderer.h"
 #include "io/fs/Filesystem.h"
 #include "io/fs/SystemPaths.h"
 #include "io/log/Logger.h"
@@ -216,6 +217,11 @@ void SaveGameList::remove(SavegameHandle handle) {
 
 bool SaveGameList::save(std::string_view name, SavegameHandle overwrite, const Image & thumbnail) {
 	
+	// The thumbnail the menu asked for when it opened (Renderer::requestSnapshot())
+	if(GRenderer) {
+		GRenderer->finishSnapshot();
+	}
+		
 	fs::path savefile;
 	if(overwrite != SavegameHandle()) {
 		savefile = savelist[size_t(overwrite.handleData())].savefile;
@@ -254,6 +260,10 @@ bool SaveGameList::save(std::string_view name, SavegameHandle overwrite, const I
 
 bool SaveGameList::quicksave(const Image & thumbnail) {
 	
+	if(GRenderer) {
+		GRenderer->finishSnapshot();
+	}
+		
 	SavegameHandle overwrite = SavegameHandle();
 	std::time_t time = std::numeric_limits<std::time_t>::max();
 	

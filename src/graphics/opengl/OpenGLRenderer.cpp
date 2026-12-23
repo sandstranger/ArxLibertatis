@@ -793,6 +793,7 @@ void OpenGLRenderer::shutdown() {
 	
 	arx_assert(isInitialized());
 #ifdef ANDROID
+	destroySnapshot();
 	destroyMultisampleFramebuffer();
 	destroyGLESVertexLayouts();
 	m_glesIndexRanges.clear();
@@ -1475,6 +1476,15 @@ bool OpenGLRenderer::getSnapshot(Image & image) {
 
 bool OpenGLRenderer::getSnapshot(Image & image, size_t width, size_t height) {
 	
+#ifdef ANDROID
+	// The read of requestSnapshot(), waited for at once
+	finishSnapshot();
+	if(!readSnapshot(image, width, height)) {
+		return false;
+	}
+	completeSnapshot(true);
+	return true;
+#else
 	// TODO handle scaling on the GPU so we don't need to download the whole image
 	
 	Image fullsize;
@@ -1483,7 +1493,147 @@ bool OpenGLRenderer::getSnapshot(Image & image, size_t width, size_t height) {
 	image.resizeFrom(fullsize, width, height);
 	
 	return true;
+#endif
 }
+
+#ifdef ANDROID
+
+/*
+ * The save thumbnail (Escape, quick save) took the frame synchronously: a read of the whole window (10 MB at
+ * 2400x1080) that waited for the GPU to finish everything queued, then a copy of it without alpha and turned
+ * upside down, to keep 320x200 of its pixels. Now the same read goes into a pixel pack buffer behind a fence, and
+ * the thumbnail takes its pixels from the mapped buffer when the GPU is done: at a later frame's start for the
+ * menu's (nothing waits), at once for the quick save's. The pixels are the ones Image::resizeFrom() took.
+ */
+bool OpenGLRenderer::readSnapshot(Image & image, size_t width, size_t height) {
+	
+	const Vec2i size = mainApp->getWindow()->getSize();
+	if(size.x <= 0 || size.y <= 0 || width == 0 || height == 0) {
+		image.create(width, height, Image::Format_R8G8B8);
+		return false;
+	}
+	
+	// The frame as getSnapshot(Image &) reads it
+	const bool resolve = m_glesMSAAResolveBlit && m_glesMSAAFramebuffer;
+	if(resolve) {
+		const Vec2i samples = m_glesMSAASize;
+		if(m_scissor.isValid()) {
+			glDisable(GL_SCISSOR_TEST);
+		}
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GL_NONE);
+		glBlitFramebuffer(0, 0, samples.x, samples.y, 0, 0, samples.x, samples.y,
+		                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		if(m_scissor.isValid()) {
+			glEnable(GL_SCISSOR_TEST);
+		}
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, GL_NONE);
+	}
+	
+	if(!m_snapshotBuffer) {
+		glGenBuffers(1, &m_snapshotBuffer);
+	}
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, m_snapshotBuffer);
+	glBufferData(GL_PIXEL_PACK_BUFFER, GLsizeiptr(size.x) * GLsizeiptr(size.y) * 4, nullptr, GL_STREAM_READ);
+	glReadPixels(0, 0, size.x, size.y, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, GL_NONE);
+	
+	if(resolve) {
+		glBindFramebuffer(GL_FRAMEBUFFER, m_glesMSAAFramebuffer);
+	}
+	
+	m_snapshotFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	m_snapshotFrameSize = size;
+	m_snapshotImage = &image;
+	m_snapshotImageSize = Vec2i(s32(width), s32(height));
+	
+	return true;
+}
+
+void OpenGLRenderer::completeSnapshot(bool wait) {
+	
+	if(!m_snapshotFence) {
+		return;
+	}
+	
+	// Waiting in the frame of the read: the fence is not flushed yet
+	const GLenum status = glClientWaitSync(m_snapshotFence, wait ? GL_SYNC_FLUSH_COMMANDS_BIT : 0,
+	                                       wait ? GLuint64(5000000000ull) : GLuint64(0));
+	if(status == GL_TIMEOUT_EXPIRED && !wait) {
+		return; // next frame
+	}
+	glDeleteSync(m_snapshotFence);
+	m_snapshotFence = nullptr;
+	
+	Image * image = m_snapshotImage;
+	m_snapshotImage = nullptr;
+	if(!image) {
+		destroySnapshot();
+		return;
+	}
+	
+	const size_t width = size_t(m_snapshotImageSize.x);
+	const size_t height = size_t(m_snapshotImageSize.y);
+	image->create(width, height, Image::Format_R8G8B8);
+	if(status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) {
+		std::fill(image->getData(), image->getData() + width * height * 3, 0); // black, as a failed read
+		destroySnapshot();
+		return;
+	}
+	
+	const size_t frameWidth = size_t(m_snapshotFrameSize.x);
+	const size_t frameHeight = size_t(m_snapshotFrameSize.y);
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, m_snapshotBuffer);
+	const unsigned char * pixels = static_cast<const unsigned char *>(
+		glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, GLsizeiptr(frameWidth * frameHeight * 4), GL_MAP_READ_BIT));
+	if(pixels) {
+		// Image::resizeFrom() of the frame read as RGB rows top to bottom (GL's rows go up): the same steps
+		unsigned char * dest = image->getData();
+		float ySource = 0.f;
+		const float yDelta = float(frameHeight) / float(height);
+		const float xDelta = float(frameWidth) / float(width);
+		for(size_t y = 0; y < height; y++) {
+			const size_t sourceRow = std::min(size_t(ySource), frameHeight - 1);
+			const unsigned char * row = pixels + (frameHeight - 1 - sourceRow) * frameWidth * 4;
+			float xSource = 0.f;
+			for(size_t x = 0; x < width; x++) {
+				const unsigned char * pixel = row + std::min(size_t(xSource), frameWidth - 1) * 4;
+				dest[0] = pixel[0];
+				dest[1] = pixel[1];
+				dest[2] = pixel[2];
+				dest += 3;
+				xSource += xDelta;
+			}
+			ySource += yDelta;
+		}
+		glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+	}
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, GL_NONE);
+	
+	destroySnapshot();
+}
+
+void OpenGLRenderer::destroySnapshot() {
+	if(m_snapshotFence) {
+		glDeleteSync(m_snapshotFence);
+		m_snapshotFence = nullptr;
+	}
+	m_snapshotImage = nullptr;
+	if(m_snapshotBuffer) {
+		glDeleteBuffers(1, &m_snapshotBuffer); // the frame's copy is not kept
+		m_snapshotBuffer = 0;
+	}
+}
+
+void OpenGLRenderer::requestSnapshot(Image & image, size_t width, size_t height) {
+	finishSnapshot();
+	readSnapshot(image, width, height);
+}
+
+void OpenGLRenderer::finishSnapshot() {
+	completeSnapshot(true);
+}
+
+#endif // ANDROID
 
 static const GLenum arxToGlBlendFactor[] = {
 	GL_ZERO, // BlendZero,
@@ -3207,6 +3357,9 @@ void OpenGLRenderer::beginFrame() {
 
 	m_glesPassStarted = false;
 	m_glesPassCleared = 0;
+
+	// A snapshot of an earlier frame, if the GPU is done with it
+	completeSnapshot(false);
 
 	// The streams' slots of this frame (their fences from four frames ago); the light blocks and the index ranges
 	// of the last frame are not written into again

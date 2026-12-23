@@ -506,6 +506,14 @@ public:
 	virtual bool getSnapshot(Image & image) = 0;
 	virtual bool getSnapshot(Image & image, size_t width, size_t height) = 0;
 	
+	/*!
+	 * getSnapshot(image, width, height) without waiting for the GPU: the image is written once the frame's pixels
+	 * are back, at the start of a later frame or at finishSnapshot(). The image has to live until then.
+	 */
+	virtual void requestSnapshot(Image & image, size_t width, size_t height) { getSnapshot(image, width, height); }
+	//! Writes the image of a requestSnapshot() that still waits for the GPU (waiting for it)
+	virtual void finishSnapshot() { }
+	
 	void setRenderState(RenderState state) noexcept { m_state = state; }
 	[[nodiscard]] RenderState getRenderState() const noexcept { return m_state; }
 	
