@@ -1682,6 +1682,21 @@ public:
 		}
 		
 		{
+			std::string_view label = getLocalised("system_menus_auto_aim");
+			auto cb = std::make_unique<CycleTextWidget>(sliderSize(), hFontMenu, label);
+			cb->valueChanged = [](int pos, std::string_view /* string */) {
+				config.input.autoAim = AutoAim(pos);
+				config.save();
+			};
+			cb->addEntry(getLocalised("system_menus_auto_aim_off"));
+			cb->addEntry(getLocalised("system_menus_auto_aim_low"));
+			cb->addEntry(getLocalised("system_menus_auto_aim_standard"));
+			cb->addEntry(getLocalised("system_menus_auto_aim_high"));
+			cb->setValue(int(config.input.autoAim));
+			addCenter(std::move(cb));
+		}
+		
+		{
 			std::string_view label = getLocalised("system_menus_quick_level_transition");
 			auto cb = std::make_unique<CycleTextWidget>(sliderSize(), hFontMenu, label);
 			cb->valueChanged = [](int pos, std::string_view /* string */) noexcept {

@@ -1883,6 +1883,9 @@ void ArxGame::manageKeyMouse() {
 				player.desiredangle.setYaw(MAKEANGLE(player.desiredangle.getYaw() - rotation.x));
 			}
 		}
+		
+		ARX_PLAYER_AutoAim();
+		
 	}
 	
 	manageEntityDescription();

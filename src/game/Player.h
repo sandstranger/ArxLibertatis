@@ -541,6 +541,14 @@ void ARX_PLAYER_Invulnerability(long flag);
 
 void ForcePlayerLookAtIO(Entity * io);
 
+/*!
+ * \brief Auto aim: turn the view gently towards the enemy near the crosshair
+ *
+ * Works on player.desiredangle, after all the input of this frame, so it helps
+ * whatever the player aims with. config.input.autoAim sets how strongly.
+ */
+void ARX_PLAYER_AutoAim();
+
 void ARX_SPSound();
 
 #endif // ARX_GAME_PLAYER_H

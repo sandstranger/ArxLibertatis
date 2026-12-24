@@ -154,6 +154,14 @@ enum AutoReadyWeapon {
 	AlwaysAutoReadyWeapon = 2,
 };
 
+//! How strongly the view turns towards an enemy near the crosshair, see ARX_PLAYER_AutoAim()
+enum AutoAim {
+	AutoAimOff = 0,
+	AutoAimLow = 1,
+	AutoAimStandard = 2,
+	AutoAimHigh = 3,
+};
+
 struct ActionKey {
 	
 	explicit constexpr ActionKey(InputKeyId key_0 = UNUSED,
@@ -264,6 +272,7 @@ public:
 		bool borderTurning;
 		bool useAltRuneRecognition;
 		bool improvedBowAim;
+		AutoAim autoAim;
 		int enemyHealth; //!< how much life creatures get: 1 normal, 2 double, 3 triple
 		bool creatureBars; //!< health bars with names over creatures in view
 		bool targetFrame; //!< the top-left frame for the creature being fought

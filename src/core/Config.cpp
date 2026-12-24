@@ -91,7 +91,8 @@ constexpr const int
 	migration = Config::OriginalAssets,
 	quicksaveSlots = 3,
 	bufferSize = 0,
-	quickLevelTransition = JumpToChangeLevel;
+	quickLevelTransition = JumpToChangeLevel,
+	autoAim = AutoAimOff;
 const int enemyHealth = 1;
 const bool creatureBars = false;
 const bool targetFrame = true;
@@ -312,6 +313,7 @@ constexpr const std::string_view
 	borderTurning = "border_turning",
 	useAltRuneRecognition = "improved_rune_recognition",
 	improvedBowAim = "improved_bow_aim",
+	autoAim = "auto_aim",
 	quickLevelTransition = "quick_level_transition",
 	enemyHealth = "enemy_health",
 	creatureBars = "creature_health_bars",
@@ -607,6 +609,7 @@ bool Config::save() {
 	writer.writeKey(Key::borderTurning, input.borderTurning);
 	writer.writeKey(Key::useAltRuneRecognition, input.useAltRuneRecognition);
 	writer.writeKey(Key::improvedBowAim, input.improvedBowAim);
+	writer.writeKey(Key::autoAim, int(input.autoAim));
 	writer.writeKey(Key::quickLevelTransition, int(input.quickLevelTransition));
 	writer.writeKey(Key::enemyHealth, input.enemyHealth);
 	writer.writeKey(Key::creatureBars, input.creatureBars);
@@ -756,6 +759,8 @@ bool Config::init(const fs::path & file) {
 	input.borderTurning = reader.getKey(Section::Input, Key::borderTurning, Default::borderTurning);
 	input.useAltRuneRecognition = reader.getKey(Section::Input, Key::useAltRuneRecognition, Default::useAltRuneRecognition);
 	input.improvedBowAim = reader.getKey(Section::Input, Key::improvedBowAim, Default::improvedBowAim);
+	int autoAim = reader.getKey(Section::Input, Key::autoAim, Default::autoAim);
+	input.autoAim = AutoAim(glm::clamp(autoAim, int(AutoAimOff), int(AutoAimHigh)));
 	int quickLevelTransition = reader.getKey(Section::Input, Key::quickLevelTransition, Default::quickLevelTransition);
 	input.quickLevelTransition = QuickLevelTransition(glm::clamp(quickLevelTransition, 0, 2));
 	input.enemyHealth = glm::clamp(reader.getKey(Section::Input, Key::enemyHealth, Default::enemyHealth), 1, 3);

@@ -82,6 +82,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "game/spell/Cheat.h"
 
 #include "gui/CharacterCreation.h"
+#include "gui/CinematicBorder.h"
 #include "gui/Dragging.h"
 #include "gui/Hud.h"
 #include "gui/Menu.h"
@@ -98,6 +99,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "graphics/GlobalFog.h"
 #include "graphics/GraphicsTypes.h"
 #include "graphics/Math.h"
+#include "graphics/Raycast.h"
 #include "graphics/Renderer.h"
 #include "graphics/Vertex.h"
 #include "graphics/data/TextureContainer.h"
@@ -1995,6 +1997,189 @@ void ForcePlayerLookAtIO(Entity * io) {
 	}
 	
 	player.desiredangle = player.angle = Camera::getLookAtAngle(pos, target);
+}
+
+/*
+ * Auto aim is the target adhesion of DOOM 3 BFG Edition's idAimAssist with its
+ * numbers: one step 60 times a second, at most so many degrees, and at most a
+ * quarter of that. The reach is BFG's in Arx units, which are centimeters (the
+ * eyes are 160 up here and 68 there). Low is BFG's own strength, the others
+ * turn faster and reach wider.
+ */
+namespace {
+
+struct AutoAimLevel {
+	float step; //!< degrees
+	float radius; //!< how far from the line of sight a target may be
+};
+
+constexpr AutoAimLevel g_autoAimLevels[] = {
+	{ 0.f, 0.f },
+	{ 0.6f, 225.f }, // 9 degrees per second
+	{ 1.5f, 300.f }, // 22.5
+	{ 3.f, 375.f }, // 45
+};
+
+constexpr float g_autoAimMaxShare = 0.25f;
+
+//! As far as creatures see the player, see isPlayerBodyVisibleTo()
+constexpr float g_autoAimMaxDistance = 2000.f;
+
+} // anonymous namespace
+
+/*!
+ * \param armed the player has a weapon in hand or is casting, so may be the one to start the fight
+ */
+static bool isAutoAimTarget(const Entity & npc, bool armed) {
+	
+	if(npc == *entities.player() || !npc.obj || IsDeadNPC(npc) || coop::isAvatarEntity(&npc)
+	   || !(npc.gameFlags & GFLAG_ISINTREATZONE)
+	   || (npc.gameFlags & (GFLAG_INVISIBILITY | GFLAG_MEGAHIDE))
+	   || (npc.ioflags & IO_INVULNERABILITY)) {
+		return false;
+	}
+	
+	auto isPlayerBody = [](const Entity * entity) {
+		return entity && (entity == entities.player() || coop::isAvatarEntity(entity));
+	};
+	
+	if(isPlayerBody(entities.get(npc._npcdata->summoner))) {
+		return false;
+	}
+	
+	// Casters fight with BEHAVIOUR_MAGIC alone, so isEnemy() would miss them
+	const Behaviour behavior = npc._npcdata->behavior;
+	const bool fighting = !(behavior & BEHAVIOUR_FRIENDLY)
+	                      && (behavior & (BEHAVIOUR_FIGHT | BEHAVIOUR_MAGIC | BEHAVIOUR_DISTANT));
+	if(!fighting && (!armed || coop::isVermin(npc))) {
+		return false;
+	}
+	
+	/*
+	 * Creature scripts keep "enemy to the player at the moment" in this
+	 * variable. It is 0 for those who only pretend to be dead or wait in an
+	 * ambush, so auto aim does not give them away.
+	 */
+	if(GETVarValueLong(npc.m_variables, "\xA7" "enemy") != 0) {
+		return true;
+	}
+	
+	return fighting && isPlayerBody(entities.get(npc.targetinfo));
+}
+
+//! Is there nothing in the way that would stop an arrow?
+static bool isAutoAimPointVisible(const Entity & npc, const Vec3f & eye, const Vec3f & point) {
+	
+	const PolyType ignored = POLY_WATER | POLY_TRANS | POLY_NOCOL;
+	
+	if(raycastScene(eye, point, ignored, RaycastIgnorePlayer | RaycastAnyHit)) {
+		return false;
+	}
+	
+	// Weapons and shields in someone's hands are entities of their own
+	EntityRaycastResult hit = raycastEntities(eye, point, ignored, RaycastIgnorePlayer);
+	return !hit || hit.entity == &npc || hit.entity->show == SHOW_FLAG_LINKED;
+}
+
+void ARX_PLAYER_AutoAim() {
+	
+	if(config.input.autoAim == AutoAimOff) {
+		return;
+	}
+	
+	if(ARXmenu.mode() != Mode_InGame || BLOCK_PLAYER_CONTROLS || g_gameTime.isPaused()
+	   || player.m_paralysed || player.lifePool.current <= 0.f
+	   || isInCinematic() || cinematicBorder.isActive() || eyeball.isActive() || coop::mmoThird()
+	   || (player.Interface & (INTER_PLAYERBOOK | INTER_NEW_INVENTORY)) || g_note.isOpen()) {
+		return;
+	}
+	
+	// Runes are drawn with the cursor, but the spell leaves where the player looks
+	const bool casting = player.doingmagic == 2 || (player.Interface & INTER_INSTANT_MAGIC);
+	if(!PLAYER_MOUSELOOK_ON && !casting) {
+		return;
+	}
+	
+	const bool armed = casting || (player.Interface & INTER_COMBATMODE);
+	const AutoAimLevel & level = g_autoAimLevels[config.input.autoAim];
+	const Vec3f eye = coop::eyePos();
+	const Vec3f forward = angleToVector(player.desiredangle);
+	
+	float bestScore = -std::numeric_limits<float>::max();
+	float bestShare = 0.f;
+	Vec3f bestPoint(0.f);
+	
+	for(Entity & npc : entities.inScene(IO_NPC)) {
+		
+		if(!isAutoAimTarget(npc, armed)) {
+			continue;
+		}
+		
+		// The upper chest, or the middle of low creatures
+		const float height = -getEntityHeight(npc);
+		const Vec3f chest = npc.pos - Vec3f(0.f, height * (height < 120.f ? 0.5f : 0.75f), 0.f);
+		
+		const float distance = glm::distance(chest, eye);
+		if(distance < 1.f || distance > g_autoAimMaxDistance) {
+			continue;
+		}
+		
+		const float cosine = std::min(glm::dot(chest - eye, forward) / distance, 1.f);
+		if(cosine <= 0.f) {
+			continue;
+		}
+		
+		const float beside = distance * std::sqrt(1.f - cosine * cosine);
+		const float share = std::min(1.f - beside / level.radius, g_autoAimMaxShare);
+		if(share <= 0.f) {
+			continue;
+		}
+		
+		// Mostly how directly the player looks at it, and a bit how near it is
+		const float score = cosine * 0.8f + (1.f - distance / g_autoAimMaxDistance) * 0.2f;
+		if(score <= bestScore) {
+			continue;
+		}
+		
+		Vec3f point = chest;
+		if(!isAutoAimPointVisible(npc, eye, point)) {
+			VertexId head = npc.obj->fastaccess.head_group_origin;
+			if(!head) {
+				continue;
+			}
+			point = npc.obj->vertexWorldPositions[head].v;
+			// Not computed yet for creatures that just appeared
+			if(fartherThan(point, npc.pos, 400.f) || !isAutoAimPointVisible(npc, eye, point)) {
+				continue;
+			}
+		}
+		
+		bestScore = score;
+		bestShare = share;
+		bestPoint = point;
+		
+	}
+	
+	if(bestShare <= 0.f || !fartherThan(bestPoint, eye, 1.f)) {
+		return;
+	}
+	
+	// Two steps (30 fps) at most: more could swing past the target
+	const float steps = glm::clamp(toMsf(g_platformTime.lastFrameDuration()) * 0.06f, 0.f, 2.f);
+	const float turn = bestShare * steps;
+	
+	const Anglef wanted = vectorToAngle(bestPoint - eye);
+	const float yaw = MAKEANGLE(player.desiredangle.getYaw());
+	const float pitch = AngleDifference(0.f, MAKEANGLE(player.desiredangle.getPitch()));
+	const float yawOffset = AngleDifference(yaw, MAKEANGLE(wanted.getYaw()));
+	const float pitchOffset = wanted.getPitch() - pitch;
+	
+	player.desiredangle.setYaw(MAKEANGLE(yaw + glm::clamp(yawOffset, -level.step, level.step) * turn));
+	
+	// The same limits as for the mouse, see ArxGame::manageKeyMouse()
+	const float newPitch = pitch + glm::clamp(pitchOffset, -level.step, level.step) * turn;
+	player.desiredangle.setPitch(MAKEANGLE(glm::clamp(newPitch, -59.f, 74.9f)));
+	
 }
 
 /*!
