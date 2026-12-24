@@ -53,6 +53,52 @@ size_t alignUp(size_t value, size_t alignment) {
 
 } // anonymous namespace
 
+void GLESFrameFences::presented(u64 frames) {
+
+	// The one question a frame, oldest first (a fence passes after the ones before it): no timeout, no flush bit.
+	// Anything but "not yet" ends the fence: an error must not leave the streams without slots forever.
+	size_t done = 0;
+	while(done < m_count && glClientWaitSync(m_pending[done].fence, 0, 0) != GL_TIMEOUT_EXPIRED) {
+		m_doneBefore = m_pending[done].frames;
+		glDeleteSync(m_pending[done].fence);
+		done++;
+	}
+	if(done) {
+		for(size_t i = done; i < m_count; i++) {
+			m_pending[i - done] = m_pending[i];
+		}
+		m_count -= done;
+	}
+
+	if(frames == m_fenced) {
+		return; // no frame since the last fence (the first frame of a context)
+	}
+
+	if(m_count == MaxPending) {
+		// More frames behind than the swaps let through: the newest fence stands for the frames since it, too
+		glDeleteSync(m_pending[--m_count].fence);
+	}
+	if(GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)) {
+		m_pending[m_count].fence = fence;
+		m_pending[m_count].frames = frames;
+		m_count++;
+		m_fenced = frames;
+	}
+}
+
+void GLESFrameFences::destroy() {
+	for(size_t i = 0; i < m_count; i++) {
+		glDeleteSync(m_pending[i].fence);
+	}
+	forget();
+}
+
+void GLESFrameFences::forget() {
+	// Nothing of a new context is read by the frames of the old one
+	m_count = 0;
+	m_doneBefore = m_fenced;
+}
+
 GLESStreamBuffer::~GLESStreamBuffer() {
 	arx_assert(m_buffer == GL_NONE);
 }
@@ -65,13 +111,6 @@ void GLESStreamBuffer::bindCopy(GLuint buffer) {
 	if(s_copyBound != buffer) {
 		glBindBuffer(GL_COPY_WRITE_BUFFER, buffer);
 		s_copyBound = buffer;
-	}
-}
-
-void GLESStreamBuffer::deleteFence(GLsync & fence) {
-	if(fence) {
-		glDeleteSync(fence);
-		fence = nullptr;
 	}
 }
 
@@ -90,7 +129,7 @@ bool GLESStreamBuffer::create(const char * name, size_t slotSize, size_t alignme
 	LogInfo << "GLES " << m_name << " stream: " << SlotCount << " slots of " << (m_slotSize / 1024) << " KiB, "
 	        << (m_persistent ? "persistent mapping (GL_EXT_buffer_storage), explicit flushes"
 	                         : "unsynchronized glMapBufferRange of each flush")
-	        << ", a fence a slot";
+	        << ", written again when the frame fences say the GPU is done with a slot";
 
 	return true;
 }
@@ -132,8 +171,8 @@ bool GLESStreamBuffer::createBuffer(size_t slotSize) {
 		m_staging.shrink_to_fit();
 	}
 
-	for(GLsync & fence : m_fences) {
-		fence = nullptr;
+	for(bool & written : m_slotWritten) {
+		written = false;
 	}
 	m_head = m_slot * m_slotSize;
 	m_dirtyBegin = m_dirtyEnd = 0;
@@ -144,16 +183,9 @@ bool GLESStreamBuffer::createBuffer(size_t slotSize) {
 void GLESStreamBuffer::destroy() {
 
 	if(m_buffer != GL_NONE) {
-		for(GLsync & fence : m_fences) {
-			deleteFence(fence);
-		}
 		deleteStreamBuffer(m_buffer);
 	}
 	for(Retired & retired : m_retired) {
-		deleteFence(retired.fence);
-		for(GLsync & fence : retired.slotFences) {
-			deleteFence(fence);
-		}
 		deleteStreamBuffer(retired.buffer);
 	}
 	m_retired.clear();
@@ -169,8 +201,8 @@ void GLESStreamBuffer::destroy() {
 void GLESStreamBuffer::forget() {
 	m_buffer = GL_NONE;
 	m_mapping = nullptr;
-	for(GLsync & fence : m_fences) {
-		fence = nullptr;
+	for(bool & written : m_slotWritten) {
+		written = false;
 	}
 	m_retired.clear();
 	m_staging.clear();
@@ -181,7 +213,19 @@ void GLESStreamBuffer::forget() {
 	s_copyBound = GL_NONE;
 }
 
-void GLESStreamBuffer::beginFrame(u64 frame) {
+void GLESStreamBuffer::beginFrame(u64 frame, const GLESFrameFences & fences) {
+
+	// Buffers left behind go once the GPU is done with the last frame that read them
+	for(size_t i = 0; i < m_retired.size();) {
+		if(!fences.done(m_retired[i].lastFrame)) {
+			i++;
+			continue;
+		}
+		deleteStreamBuffer(m_retired[i].buffer);
+		m_retired.erase(m_retired.begin() + std::ptrdiff_t(i));
+	}
+
+	m_frame = frame;
 
 	if(m_buffer == GL_NONE) {
 		return;
@@ -189,16 +233,15 @@ void GLESStreamBuffer::beginFrame(u64 frame) {
 
 	m_slot = size_t(frame % SlotCount);
 
-	// Fenced SlotCount frames ago and submitted by the swaps since: no flush bit
-	if(GLsync fence = m_fences[m_slot]) {
-		while(true) {
-			const GLenum result = glClientWaitSync(fence, 0, 1000000000ull);
-			if(result != GL_TIMEOUT_EXPIRED) {
-				break;
-			}
+	// Written SlotCount frames ago. A GPU that far behind may still read it for the draws of that frame: the slot
+	// is not written and nothing waits for the GPU, the stream moves to a new buffer.
+	if(m_slotWritten[m_slot] && !fences.done(m_slotFrame[m_slot])) {
+		renew();
+		if(m_buffer == GL_NONE) {
+			return;
 		}
-		deleteFence(m_fences[m_slot]);
 	}
+	m_slotWritten[m_slot] = false;
 
 	m_head = m_slot * m_slotSize;
 	m_dirtyBegin = m_dirtyEnd = 0;
@@ -214,32 +257,9 @@ void GLESStreamBuffer::endFrame() {
 	flush();
 
 	if(m_used) {
-		arx_assert(!m_fences[m_slot]);
-		m_fences[m_slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		m_slotFrame[m_slot] = m_frame;
+		m_slotWritten[m_slot] = true;
 		m_used = false;
-	}
-
-	// Buffers left behind this frame get a fence after their last use; those whose fence passed go
-	for(Retired & retired : m_retired) {
-		if(!retired.fence) {
-			retired.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-		}
-	}
-	for(size_t i = 0; i < m_retired.size();) {
-		Retired & retired = m_retired[i];
-		GLint status = GL_UNSIGNALED;
-		GLsizei length = 0;
-		glGetSynciv(retired.fence, GL_SYNC_STATUS, 1, &length, &status);
-		if(status != GL_SIGNALED) {
-			i++;
-			continue;
-		}
-		deleteFence(retired.fence);
-		for(GLsync & fence : retired.slotFences) {
-			deleteFence(fence);
-		}
-		deleteStreamBuffer(retired.buffer);
-		m_retired.erase(m_retired.begin() + std::ptrdiff_t(i));
 	}
 }
 
@@ -269,17 +289,11 @@ GLESStreamBuffer::Allocation GLESStreamBuffer::allocate(size_t bytes, size_t str
 	return allocation;
 }
 
-void GLESStreamBuffer::grow(size_t bytes) {
-
-	// What the frame wrote so far stays where the draws read it
-	flush();
+void GLESStreamBuffer::retire(u64 lastFrame) {
 
 	Retired retired;
 	retired.buffer = m_buffer;
-	for(size_t i = 0; i < SlotCount; i++) {
-		retired.slotFences[i] = m_fences[i];
-		m_fences[i] = nullptr;
-	}
+	retired.lastFrame = lastFrame;
 	// reservations made in it may still be written this frame (markWritten())
 	retired.persistent = m_persistent;
 	retired.staging = std::move(m_staging);
@@ -288,6 +302,41 @@ void GLESStreamBuffer::grow(size_t bytes) {
 	m_retired.push_back(std::move(retired));
 	m_buffer = GL_NONE;
 	m_mapping = nullptr;
+}
+
+void GLESStreamBuffer::renew() {
+
+	// Nothing of this frame is in the buffer yet: the frames that wrote its slots read it
+	u64 lastFrame = 0;
+	for(size_t i = 0; i < SlotCount; i++) {
+		if(m_slotWritten[i]) {
+			lastFrame = std::max(lastFrame, m_slotFrame[i]);
+		}
+	}
+	const u64 busyFrame = m_slotFrame[m_slot];
+	const size_t slotSize = m_slotSize;
+	retire(lastFrame);
+
+	if(!createBuffer(slotSize)) {
+		LogError << "GLES " << m_name << " stream: could not create a buffer of " << (slotSize * SlotCount / 1024)
+		         << " KiB";
+		return;
+	}
+
+	// (the first times and then now and again: a GPU that stays behind would fill the log)
+	m_renewed++;
+	if(m_renewed <= 4 || (m_renewed & (m_renewed - 1)) == 0) {
+		LogInfo << "GLES " << m_name << " stream: the GPU is not done with frame " << busyFrame << " at frame "
+		        << m_frame << ", a new buffer instead of a wait (" << m_renewed << " so far)";
+	}
+}
+
+void GLESStreamBuffer::grow(size_t bytes) {
+
+	// What the frame wrote so far stays where the draws read it
+	flush();
+
+	retire(m_frame);
 
 	const size_t slotSize = std::max(m_slotSize * 2, alignUp(bytes, m_alignment) * 2);
 	if(!createBuffer(slotSize)) {

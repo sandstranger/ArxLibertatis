@@ -669,6 +669,7 @@ void OpenGLRenderer::reinit() {
 	m_glesVertexStream.forget();
 	m_glesIndexStream.forget();
 	m_glesUniformStream.forget();
+	m_glesFrameFences.forget();
 	m_glesWorldTransformValid = false;
 	m_glesScreenTransformSize = Vec2i(0);
 	m_glalphaToCoverage = false;
@@ -1483,7 +1484,9 @@ bool OpenGLRenderer::getSnapshot(Image & image) {
 bool OpenGLRenderer::getSnapshot(Image & image, size_t width, size_t height) {
 	
 #ifdef ANDROID
-	// The read of requestSnapshot(), waited for at once
+	// The read of requestSnapshot() with its pixels taken at once: mapping the buffer waits for the GPU, as a read
+	// into memory does. For who cannot come back for the image later (nobody in the game does that: the quick save
+	// and the menu ask with requestSnapshot()).
 	finishSnapshot();
 	if(!readSnapshot(image, width, height)) {
 		return false;
@@ -1507,9 +1510,11 @@ bool OpenGLRenderer::getSnapshot(Image & image, size_t width, size_t height) {
 /*
  * The save thumbnail (Escape, quick save) took the frame synchronously: a read of the whole window (10 MB at
  * 2400x1080) that waited for the GPU to finish everything queued, then a copy of it without alpha and turned
- * upside down, to keep 320x200 of its pixels. Now the same read goes into a pixel pack buffer behind a fence, and
- * the thumbnail takes its pixels from the mapped buffer when the GPU is done: at a later frame's start for the
- * menu's (nothing waits), at once for the quick save's. The pixels are the ones Image::resizeFrom() took.
+ * upside down, to keep 320x200 of its pixels. Now the same read goes into a pixel pack buffer, and the thumbnail
+ * takes its pixels from the mapped buffer when the GPU is done with the frame: at the start of a later frame, for
+ * the menu's and for the quick save's (which is written then). The read has no fence of its own: a fence in the
+ * frame of the read would have to be flushed to be waited for, the frame fences (GLESFrameFences, one after each
+ * swap) say when the frame is done. The pixels are the ones Image::resizeFrom() took.
  */
 bool OpenGLRenderer::readSnapshot(Image & image, size_t width, size_t height) {
 	
@@ -1552,7 +1557,7 @@ bool OpenGLRenderer::readSnapshot(Image & image, size_t width, size_t height) {
 		glBindFramebuffer(GL_FRAMEBUFFER, m_glesMSAAFramebuffer);
 	}
 	
-	m_snapshotFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	m_snapshotFrame = m_glesFrame;
 	m_snapshotFrameSize = size;
 	m_snapshotImage = &image;
 	m_snapshotImageSize = Vec2i(s32(width), s32(height));
@@ -1560,36 +1565,24 @@ bool OpenGLRenderer::readSnapshot(Image & image, size_t width, size_t height) {
 	return true;
 }
 
-void OpenGLRenderer::completeSnapshot(bool wait) {
+void OpenGLRenderer::completeSnapshot(bool now) {
 	
-	if(!m_snapshotFence) {
+	if(!m_snapshotImage) {
 		return;
 	}
 	
-	// Waiting in the frame of the read: the fence is not flushed yet
-	const GLenum status = glClientWaitSync(m_snapshotFence, wait ? GL_SYNC_FLUSH_COMMANDS_BIT : 0,
-	                                       wait ? GLuint64(5000000000ull) : GLuint64(0));
-	if(status == GL_TIMEOUT_EXPIRED && !wait) {
-		return; // next frame
+	// The GPU is done with the frame of the read (asked after the last swap): the pixels are in the buffer.
+	// Otherwise a later frame, unless they are needed now: then the map below waits for the read.
+	if(!now && !m_glesFrameFences.done(m_snapshotFrame)) {
+		return;
 	}
-	glDeleteSync(m_snapshotFence);
-	m_snapshotFence = nullptr;
 	
 	Image * image = m_snapshotImage;
 	m_snapshotImage = nullptr;
-	if(!image) {
-		destroySnapshot();
-		return;
-	}
 	
 	const size_t width = size_t(m_snapshotImageSize.x);
 	const size_t height = size_t(m_snapshotImageSize.y);
 	image->create(width, height, Image::Format_R8G8B8);
-	if(status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) {
-		std::fill(image->getData(), image->getData() + width * height * 3, 0); // black, as a failed read
-		destroySnapshot();
-		return;
-	}
 	
 	const size_t frameWidth = size_t(m_snapshotFrameSize.x);
 	const size_t frameHeight = size_t(m_snapshotFrameSize.y);
@@ -1617,6 +1610,8 @@ void OpenGLRenderer::completeSnapshot(bool wait) {
 			ySource += yDelta;
 		}
 		glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+	} else {
+		std::fill(image->getData(), image->getData() + width * height * 3, 0); // black, as a failed read
 	}
 	glBindBuffer(GL_PIXEL_PACK_BUFFER, GL_NONE);
 	
@@ -1624,10 +1619,6 @@ void OpenGLRenderer::completeSnapshot(bool wait) {
 }
 
 void OpenGLRenderer::destroySnapshot() {
-	if(m_snapshotFence) {
-		glDeleteSync(m_snapshotFence);
-		m_snapshotFence = nullptr;
-	}
 	m_snapshotImage = nullptr;
 	if(m_snapshotBuffer) {
 		glDeleteBuffers(1, &m_snapshotBuffer); // the frame's copy is not kept
@@ -1636,7 +1627,12 @@ void OpenGLRenderer::destroySnapshot() {
 }
 
 void OpenGLRenderer::requestSnapshot(Image & image, size_t width, size_t height) {
-	finishSnapshot();
+	if(m_snapshotImage == &image) {
+		// Asked for again before its pixels were back: this frame takes the place of that one
+		m_snapshotImage = nullptr;
+	} else {
+		finishSnapshot();
+	}
 	readSnapshot(image, width, height);
 }
 
@@ -3208,6 +3204,7 @@ void OpenGLRenderer::destroyGLESStreams() {
 	m_glesVertexStream.destroy();
 	m_glesIndexStream.destroy();
 	m_glesUniformStream.destroy();
+	m_glesFrameFences.destroy();
 	m_glesLightData = nullptr;
 	m_glesLightSetData = nullptr;
 }
@@ -3463,14 +3460,18 @@ void OpenGLRenderer::beginFrame() {
 	m_glesPassStarted = false;
 	m_glesPassCleared = 0;
 
+	// The swap is just behind and no render pass is open: the one place of a frame where a fence does not cut a
+	// pass. The fence of the frame presented, and the one question about the frames before it (no flush, no wait).
+	m_glesFrameFences.presented(m_glesFrame);
+
 	// A snapshot of an earlier frame, if the GPU is done with it
 	completeSnapshot(false);
 
-	// The streams' slots of this frame (their fences from four frames ago); the light blocks and the index ranges
-	// of the last frame are not written into again
-	m_glesVertexStream.beginFrame(m_glesFrame);
-	m_glesIndexStream.beginFrame(m_glesFrame);
-	m_glesUniformStream.beginFrame(m_glesFrame);
+	// The streams' slots of this frame, written four frames ago (a new buffer if the GPU is not done with that
+	// frame); the light blocks and the index ranges of the last frame are not written into again
+	m_glesVertexStream.beginFrame(m_glesFrame, m_glesFrameFences);
+	m_glesIndexStream.beginFrame(m_glesFrame, m_glesFrameFences);
+	m_glesUniformStream.beginFrame(m_glesFrame, m_glesFrameFences);
 	m_glesLightData = nullptr;
 	m_glesLightSetData = nullptr;
 	m_glesUploadedLights = 0;
@@ -3493,7 +3494,7 @@ void OpenGLRenderer::endFrame() {
 		invalidateAttachments(true, false, true);
 	}
 
-	// A fence behind the frame's slots
+	// The frame's last writes; its fence comes after the swap (beginFrame())
 	m_glesVertexStream.endFrame();
 	m_glesIndexStream.endFrame();
 	m_glesUniformStream.endFrame();

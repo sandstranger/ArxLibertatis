@@ -217,7 +217,8 @@ void SaveGameList::remove(SavegameHandle handle) {
 
 bool SaveGameList::save(std::string_view name, SavegameHandle overwrite, const Image & thumbnail) {
 	
-	// The thumbnail the menu asked for when it opened (Renderer::requestSnapshot())
+	// The thumbnail the menu asked for when it opened (Renderer::requestSnapshot()) is written a few frames after
+	// that; this only does something for a save in those very frames
 	if(GRenderer) {
 		GRenderer->finishSnapshot();
 	}

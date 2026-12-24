@@ -205,6 +205,8 @@ static bool s_hasPlayerMouseLookBeforeFocusLoss = false;
 
 // Done once the frame is rendered, with it as the screenshot (see ArxGame::doFrame())
 static bool s_quickSaveRequested = false;
+// The quick save's frame is read, the save is written when its pixels are back
+static bool s_quickSaveSnapshot = false;
 static bool s_screenshotRequested = false;
 
 extern CircularVertexBuffer<TexturedVertex> * pDynamicVertexBuffer_TLVERTEX; // VB using TLVERTEX format.
@@ -1396,12 +1398,19 @@ void ArxGame::doFrame() {
 		if(s_quickSaveRequested) {
 			s_quickSaveRequested = false;
 			if(ARXmenu.mode() == Mode_InGame) {
-				GRenderer->getSnapshot(savegame_thumbnail, config.interface.thumbnailSize.x,
-				                       config.interface.thumbnailSize.y);
+				// Read without waiting for the GPU (a wait here stalls a tile GPU in the middle of the frame)
+				GRenderer->requestSnapshot(savegame_thumbnail, config.interface.thumbnailSize.x,
+				                           config.interface.thumbnailSize.y);
 				g_hudRoot.quickSaveIconGui.show();
-				ARX_QuickSave();
-				g_platformTime.updateFrame();
+				s_quickSaveSnapshot = true;
 			}
+		}
+		// The save is written when the pixels are there: at once where the read is synchronous, a few frames
+		// later where the renderer reads them back behind the frame
+		if(s_quickSaveSnapshot && !GRenderer->snapshotPending()) {
+			s_quickSaveSnapshot = false;
+			ARX_QuickSave();
+			g_platformTime.updateFrame();
 		}
 		ARX_Menu_FrameRendered();
 		if(s_screenshotRequested) {

@@ -518,7 +518,10 @@ public:
 	 * are back, at the start of a later frame or at finishSnapshot(). The image has to live until then.
 	 */
 	virtual void requestSnapshot(Image & image, size_t width, size_t height) { getSnapshot(image, width, height); }
-	//! Writes the image of a requestSnapshot() that still waits for the GPU (waiting for it)
+	//! The image of requestSnapshot() is not written yet: come back in a later frame
+	virtual bool snapshotPending() const { return false; }
+	//! Writes the image of a requestSnapshot() that still waits for the GPU (waiting for it). The game does not get
+	//! here with one pending: it asks snapshotPending() or comes many frames later.
 	virtual void finishSnapshot() { }
 	
 	void setRenderState(RenderState state) noexcept { m_state = state; }

@@ -142,6 +142,7 @@ public:
 	bool getSnapshot(Image & image, size_t width, size_t height) override;
 #ifdef ANDROID
 	void requestSnapshot(Image & image, size_t width, size_t height) override;
+	bool snapshotPending() const override { return m_snapshotImage != nullptr; }
 	void finishSnapshot() override;
 #endif
 
@@ -299,7 +300,7 @@ private:
 	
 	// Snapshots read back into a pixel pack buffer (see requestSnapshot())
 	bool readSnapshot(Image & image, size_t width, size_t height);
-	void completeSnapshot(bool wait);
+	void completeSnapshot(bool now);
 	void destroySnapshot();
 
 	/*!
@@ -404,6 +405,8 @@ private:
 	GLESStreamBuffer m_glesVertexStream;
 	GLESStreamBuffer m_glesIndexStream;
 	GLESStreamBuffer m_glesUniformStream;
+	//! Which frames the GPU is done with: one fence a swap, asked once a frame (see GLESFrameFences)
+	GLESFrameFences m_glesFrameFences;
 
 	//! Where uploadIndexRanges() put a range in the index stream
 	struct GLESIndexRange {
@@ -438,7 +441,7 @@ private:
 	
 	// A snapshot on its way back: the frame in a pixel pack buffer, the image to write it into
 	GLuint m_snapshotBuffer = 0;
-	GLsync m_snapshotFence = nullptr;
+	u64 m_snapshotFrame = 0; //!< The frame read: its pixels are in the buffer once the GPU is done with it
 	Vec2i m_snapshotFrameSize = Vec2i(0);
 	Image * m_snapshotImage = nullptr;
 	Vec2i m_snapshotImageSize = Vec2i(0);
