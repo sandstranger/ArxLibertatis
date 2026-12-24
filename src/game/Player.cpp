@@ -2028,9 +2028,11 @@ constexpr float g_autoAimMaxDistance = 2000.f;
 } // anonymous namespace
 
 /*!
- * \param armed the player has a weapon in hand or is casting, so may be the one to start the fight
+ * An enemy always is a target, whether it has noticed the player or not. Those
+ * who only fight back and those a scene directs are not until they attack, and
+ * friends never are.
  */
-static bool isAutoAimTarget(const Entity & npc, bool armed) {
+static bool isAutoAimTarget(const Entity & npc) {
 	
 	if(npc == *entities.player() || !npc.obj || IsDeadNPC(npc) || coop::isAvatarEntity(&npc)
 	   || !(npc.gameFlags & GFLAG_ISINTREATZONE)
@@ -2051,8 +2053,8 @@ static bool isAutoAimTarget(const Entity & npc, bool armed) {
 	const Behaviour behavior = npc._npcdata->behavior;
 	const bool fighting = !(behavior & BEHAVIOUR_FRIENDLY)
 	                      && (behavior & (BEHAVIOUR_FIGHT | BEHAVIOUR_MAGIC | BEHAVIOUR_DISTANT));
-	if(!fighting && (!armed || coop::isVermin(npc))) {
-		return false;
+	if(fighting && isPlayerBody(entities.get(npc.targetinfo))) {
+		return true;
 	}
 	
 	/*
@@ -2060,11 +2062,13 @@ static bool isAutoAimTarget(const Entity & npc, bool armed) {
 	 * variable. It is 0 for those who only pretend to be dead or wait in an
 	 * ambush, so auto aim does not give them away.
 	 */
-	if(GETVarValueLong(npc.m_variables, "\xA7" "enemy") != 0) {
-		return true;
+	if(GETVarValueLong(npc.m_variables, "\xA7" "enemy") == 0 || coop::isVermin(npc)) {
+		return false;
 	}
 	
-	return fighting && isPlayerBody(entities.get(npc.targetinfo));
+	// The scripts let the player be while a scene has the creature, see ON DETECTPLAYER in them
+	return GETVarValueLong(npc.m_variables, "\xA7" "controls_off") == 0
+	       && !(npc.m_disabledEvents & DISABLE_DETECT);
 }
 
 //! Is there nothing in the way that would stop an arrow?
@@ -2100,7 +2104,6 @@ void ARX_PLAYER_AutoAim() {
 		return;
 	}
 	
-	const bool armed = casting || (player.Interface & INTER_COMBATMODE);
 	const AutoAimLevel & level = g_autoAimLevels[config.input.autoAim];
 	const Vec3f eye = coop::eyePos();
 	const Vec3f forward = angleToVector(player.desiredangle);
@@ -2111,7 +2114,7 @@ void ARX_PLAYER_AutoAim() {
 	
 	for(Entity & npc : entities.inScene(IO_NPC)) {
 		
-		if(!isAutoAimTarget(npc, armed)) {
+		if(!isAutoAimTarget(npc)) {
 			continue;
 		}
 		
