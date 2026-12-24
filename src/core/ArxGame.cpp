@@ -161,9 +161,6 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "platform/Process.h"
 #include "platform/ProgramOptions.h"
 #include "platform/profiler/Profiler.h"
-#ifdef ANDROID
-#include "AngleShaderCache.h"
-#endif
 #include "platform/Time.h"
 #include "platform/Thread.h"
 
@@ -478,15 +475,15 @@ bool ArxGame::initWindow(RenderWindow * window) {
 #endif    
 #ifdef ANDROID
 	/*
-	 * MSAA on the native OpenGL ES drivers: the window surface itself is multisampled (EGL_SAMPLES, 2x or the
-	 * driver's next count: Mali's 4x), the samples stay in tile memory and are resolved as the tiles are written.
-	 * No render target, no copy pass (the renderer's own MSAA framebuffer cost a full-screen store, read and
-	 * write more every frame). Under ANGLE the window stays single-sampled: a multisampled window with Swappy's
-	 * fence before the swap stores and resolves every sample in a pass of its own (Mali), so the renderer keeps
-	 * its MSAA framebuffer and one copy into the window there. Switched in the menu later: the window keeps what
-	 * it was made with until the next start (on: the renderer's framebuffer meanwhile).
+	 * MSAA: the window surface itself is multisampled (EGL_SAMPLES, 2x or the driver's next count: Mali's 4x), the
+	 * samples stay in tile memory and are resolved as the tiles are written. No render target, no copy pass (the
+	 * renderer's own MSAA framebuffer cost a full-screen store, read and write more every frame). Under ANGLE too:
+	 * the frame's pass resolves the window while it is still open at the swap, and Swappy's fence, which ended it
+	 * before, is made after the swap for such a window (AndroidGraphicsLayer/SwappyController.cpp). Switched in
+	 * the menu later: the window keeps what it was made with until the next start (on: the renderer's framebuffer
+	 * meanwhile).
 	 */
-	m_MainWindow->setMaxMSAALevel((config.video.antialiasing && !angle_enabled()) ? 2 : 1);
+	m_MainWindow->setMaxMSAALevel(config.video.antialiasing ? 2 : 1);
 #else
 	m_MainWindow->setMaxMSAALevel(config.video.antialiasing ? 8 : 1);
 #endif

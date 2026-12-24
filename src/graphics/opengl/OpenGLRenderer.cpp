@@ -58,6 +58,7 @@
 
 #ifdef ANDROID
 #include "AngleShaderCache.h"
+#include "WindowRead.h"
 
 namespace {
 
@@ -644,7 +645,7 @@ void OpenGLRenderer::reinit() {
 	m_glesMSAASamples = 0;
 	m_glesMSAASize = Vec2i(0);
 	m_glesMSAAFailed = false;
-	// A multisampled window surface (ArxGame: native drivers with antialiasing on) needs no framebuffer of ours
+	// A multisampled window surface (ArxGame: antialiasing on) needs no framebuffer of ours
 	{
 		glBindFramebuffer(GL_FRAMEBUFFER, GL_NONE);
 		GLint sampleBuffers = 0;
@@ -1452,7 +1453,12 @@ bool OpenGLRenderer::getSnapshot(Image & image) {
 		}
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, GL_NONE);
 	}
+	// (a multisampled window is read through its samples resolved)
+	const bool windowRead = m_glesWindowSamples > 1 && AndroidWindowReadBegin(0, 0, size.x, size.y);
 	glReadPixels(0, 0, size.x, size.y, GL_RGBA, GL_UNSIGNED_BYTE, rgba.getData());
+	if(windowRead) {
+		AndroidWindowReadEnd();
+	}
 	if(resolve) {
 		glBindFramebuffer(GL_FRAMEBUFFER, m_glesMSAAFramebuffer);
 	}
@@ -1534,7 +1540,12 @@ bool OpenGLRenderer::readSnapshot(Image & image, size_t width, size_t height) {
 	}
 	glBindBuffer(GL_PIXEL_PACK_BUFFER, m_snapshotBuffer);
 	glBufferData(GL_PIXEL_PACK_BUFFER, GLsizeiptr(size.x) * GLsizeiptr(size.y) * 4, nullptr, GL_STREAM_READ);
+	// (a multisampled window is read through its samples resolved)
+	const bool windowRead = m_glesWindowSamples > 1 && AndroidWindowReadBegin(0, 0, size.x, size.y);
 	glReadPixels(0, 0, size.x, size.y, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	if(windowRead) {
+		AndroidWindowReadEnd();
+	}
 	glBindBuffer(GL_PIXEL_PACK_BUFFER, GL_NONE);
 	
 	if(resolve) {
@@ -3443,8 +3454,8 @@ void OpenGLRenderer::drawLitTriangles(const TexturedVertex * vertices, const Tex
  *  - Without that extension the multisampled framebuffer is resolved into the window
  *    with glBlitFramebuffer() while its render pass is still open (one pass under ANGLE
  *    as long as it does not pre-rotate the window).
- * This also keeps the window surface single-sampled, so Swappy's sync fence before
- * eglSwapBuffers() cannot force ANGLE to store and resolve multisampled data.
+ * That framebuffer is for a window without samples (MSAA turned on in the menu after the start, a driver without
+ * such a window): a multisampled window (ArxGame::initWindow) is drawn into directly and resolved by the same pass.
  */
 
 void OpenGLRenderer::beginFrame() {
