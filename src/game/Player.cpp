@@ -2028,11 +2028,15 @@ constexpr float g_autoAimMaxDistance = 2000.f;
 } // anonymous namespace
 
 /*!
- * An enemy always is a target, whether it has noticed the player or not. Those
- * who only fight back and those a scene directs are not until they attack, and
+ * An enemy is a target whether it has noticed the player or not. Those who
+ * only fight back and those a scene directs are not until they attack, and
  * friends never are.
+ *
+ * \param armed the player has a weapon in hand or is casting. Otherwise he is
+ *              only looking around or sneaking, and the view must not turn to
+ *              those who do not fight.
  */
-static bool isAutoAimTarget(const Entity & npc) {
+static bool isAutoAimTarget(const Entity & npc, bool armed) {
 	
 	if(npc == *entities.player() || !npc.obj || IsDeadNPC(npc) || coop::isAvatarEntity(&npc)
 	   || !(npc.gameFlags & GFLAG_ISINTREATZONE)
@@ -2055,6 +2059,10 @@ static bool isAutoAimTarget(const Entity & npc) {
 	                      && (behavior & (BEHAVIOUR_FIGHT | BEHAVIOUR_MAGIC | BEHAVIOUR_DISTANT));
 	if(fighting && isPlayerBody(entities.get(npc.targetinfo))) {
 		return true;
+	}
+	
+	if(!armed && !fighting) {
+		return false;
 	}
 	
 	/*
@@ -2104,6 +2112,7 @@ void ARX_PLAYER_AutoAim() {
 		return;
 	}
 	
+	const bool armed = casting || (player.Interface & INTER_COMBATMODE);
 	const AutoAimLevel & level = g_autoAimLevels[config.input.autoAim];
 	const Vec3f eye = coop::eyePos();
 	const Vec3f forward = angleToVector(player.desiredangle);
@@ -2114,7 +2123,7 @@ void ARX_PLAYER_AutoAim() {
 	
 	for(Entity & npc : entities.inScene(IO_NPC)) {
 		
-		if(!isAutoAimTarget(npc)) {
+		if(!isAutoAimTarget(npc, armed)) {
 			continue;
 		}
 		
