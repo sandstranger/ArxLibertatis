@@ -143,6 +143,16 @@ public:
 	
 	int getMouseWheelDir() const { return iWheelDir; }
 	
+	// Gamepad
+	
+	/*!
+	 * Where the left stick walks to: x to the right, y forward, its length is the share of the full speed.
+	 * Zero with the stick at rest, and while keys walk somewhere the stick does not.
+	 *
+	 * The stick presses the walking actions too, see \ref actionPressed().
+	 */
+	Vec2f getMoveStick() const;
+	
 	// Keyboard
 	
 	int getKeyPressed() const { return iKeyId; }
@@ -199,6 +209,11 @@ private:
 	PlatformInstant iMouseTime[Mouse::ButtonCount][2];
 	int   iMouseTimeSet[Mouse::ButtonCount];
 	int   iOldNumClick[Mouse::ButtonCount];
+	
+	// Gamepad
+	
+	Vec2f m_moveStick;
+	Vec2f m_oldMoveStick;
 	
 	// Keyboard
 	

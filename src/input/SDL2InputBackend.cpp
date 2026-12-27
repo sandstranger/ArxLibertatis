@@ -19,8 +19,11 @@
 
 #include "input/SDL2InputBackend.h"
 
+#include <algorithm>
+
 #include <glm/glm.hpp>
 
+#include "gui/Menu.h"
 #include "io/log/Logger.h"
 #include "math/Rectangle.h"
 #include "platform/PlatformConfig.h"
@@ -57,17 +60,20 @@ static const Keyboard::Key padToArxKey[SDL_CONTROLLER_BUTTON_MAX] = {
         Keyboard::Key_2, // D-Pad Right
 };
 
-static const Keyboard::Key moveAxisToArxKey[2][2] {
-        { Keyboard::Key_A, Keyboard::Key_D, }, // Left X
-        { Keyboard::Key_W, Keyboard::Key_S, }, // Left Y
-};
-
 static const Mouse::Button triggerToArxButton[2] {
         Mouse::Button_1, // Left Trigger
         Mouse::Button_0, // Right Trigger
 };
 
-static constexpr float mouseSpeed = 80.0f;
+// The part of a stick's way (its length, not each axis) that is still rest, and where it counts as fully pushed:
+// many sticks do not reach 1 at their edge
+static constexpr float moveStickDeadZone = 0.2f;
+static constexpr float lookStickDeadZone = 0.15f;
+static constexpr float stickFullPush = 0.95f;
+
+// A trigger is pressed above the first and let go below the second, one resting on the border does not click by itself
+static constexpr float triggerPress = 0.25f;
+static constexpr float triggerRelease = 0.15f;
 
 #ifdef ANDROID
 static SDL2InputBackend *instance = nullptr;
@@ -77,8 +83,7 @@ static string g_pathToSDLControllerDB;
 #endif
 
 SDL2InputBackend::SDL2InputBackend(SDL2Window * window)
-        : m_pad(nullptr)
-        , m_window(window)
+        : m_window(window)
         , m_textHandler(nullptr)
         , m_editCursorPos(0)
         , m_editCursorLength(0)
@@ -88,6 +93,9 @@ SDL2InputBackend::SDL2InputBackend(SDL2Window * window)
         , cursorRelAccum(0)
         , cursorInWindow(false)
         , currentWheel(0)
+        , m_moveStick(0.f)
+        , m_lookStick(0.f)
+        , cursorRemainder(0.f)
 {
     arx_assert(window != nullptr);
 #ifdef ANDROID
@@ -104,7 +112,6 @@ SDL2InputBackend::SDL2InputBackend(SDL2Window * window)
         SDL_Log("Custom controller db was loaded from: %s", pathToSdl2ControllerDb);
     }
 #endif
-    rescanGameControllers();
 
     SDL_EventState(SDL_WINDOWEVENT, SDL_ENABLE);
     SDL_EventState(SDL_KEYDOWN, SDL_ENABLE);
@@ -379,29 +386,21 @@ SDL2InputBackend::SDL2InputBackend(SDL2Window * window)
     touchTap = false;
 #endif
 
-    std::fill_n(currentAxis, std::size(currentAxis), 0.0f);
-    std::fill_n(axisScale, std::size(axisScale), 0.25f);
+    std::fill_n(padKeyCount, std::size(padKeyCount), 0u);
+    std::fill_n(triggerHeld, std::size(triggerHeld), false);
 
-    axisDeadzone[SDL_CONTROLLER_AXIS_LEFTX] = 0.33f;
-    axisDeadzone[SDL_CONTROLLER_AXIS_LEFTY] = 0.33f;
-    axisDeadzone[SDL_CONTROLLER_AXIS_RIGHTX] = 0.15f;
-    axisDeadzone[SDL_CONTROLLER_AXIS_RIGHTY] = 0.15f;
-    axisDeadzone[SDL_CONTROLLER_AXIS_TRIGGERLEFT] = 0.25f;
-    axisDeadzone[SDL_CONTROLLER_AXIS_TRIGGERRIGHT] = 0.25f;
+    rescanGameControllers();
 }
 
 bool SDL2InputBackend::update() {
+
+    updateGamePads();
 
     currentWheel = wheel;
     std::copy(clickCount, clickCount + std::size(clickCount), currentClickCount);
     std::copy(unclickCount, unclickCount + std::size(unclickCount), currentUnclickCount);
 
     wheel = 0;
-
-    if(m_pad) {
-        SDL_GameControllerUpdate();
-        joystickToMouse(m_window->getSize());
-    }
 
     cursorRel = cursorRelAccum;
     cursorRelAccum = Vec2i(0);
@@ -468,7 +467,7 @@ bool SDL2InputBackend::isTouchTap() const {
 
 bool SDL2InputBackend::isKeyboardKeyPressed(int keyId) const {
     arx_assert(keyId >= Keyboard::KeyBase && keyId < Keyboard::KeyMax);
-    return keyStates[keyId - Keyboard::KeyBase];
+    return keyStates[keyId - Keyboard::KeyBase] || padKeyCount[keyId - Keyboard::KeyBase] != 0;
 }
 
 void SDL2InputBackend::startTextInput(const Rect & box, TextInputHandler * handler) {
@@ -515,54 +514,175 @@ std::string SDL2InputBackend::getKeyName(Keyboard::Key key) const {
     return std::string();
 }
 
-void SDL2InputBackend::joystickToMouse(const Vec2i & winSize) {
-    for(int i = 0; i < 2; ++i) {
-        const float dead = axisDeadzone[SDL_CONTROLLER_AXIS_RIGHTX + i];
-        const float val = currentAxis[SDL_CONTROLLER_AXIS_RIGHTX + i];
-        if(val > dead || val < -dead) {
-            const float scale = axisScale[SDL_CONTROLLER_AXIS_RIGHTX + i];
-            const int ival = static_cast<int>((val - dead * glm::sign(val)) * mouseSpeed * scale);
-            cursorRelAccum[i] += ival;
-            cursorAbs[i] = glm::clamp(cursorAbs[i] + ival, 0, winSize[i] - 1);
+void SDL2InputBackend::moveCursor(const Vec2f & pixels) {
+    cursorRemainder += pixels;
+    const Vec2i whole(cursorRemainder);
+    cursorRemainder -= Vec2f(whole);
+    cursorAbs = glm::clamp(cursorAbs + whole, Vec2i(0), m_window->getSize() - Vec2i(1));
+}
+
+//! Counts a press of a mouse button, or of what stands for one on a gamepad
+void SDL2InputBackend::pressMouseButton(Mouse::Button button, size_t * clicks) {
+#ifdef ANDROID
+    extern bool allowDrop;
+    extern Entity * g_draggedEntity;
+    if(g_draggedEntity && !BLOCK_PLAYER_CONTROLS && PLAYER_INTERFACE_SHOW) {
+        for(int key : config.actions[CONTROLS_CUST_ACTION].key) {
+            if(key == button) {
+                allowDrop = true;
+            }
+        }
+    }
+#endif
+    clicks[button - Mouse::ButtonBase]++;
+}
+
+void SDL2InputBackend::pressPadButton(GamePad & pad, int button) {
+    releasePadButton(pad, button);
+    InputKeyId key = padToArxKey[button];
+    if(ARXmenu.mode() != Mode_InGame) {
+        // The menus are made for a mouse and Escape
+        if(button == SDL_CONTROLLER_BUTTON_A) {
+            key = Mouse::Button_0;
+        } else if(button == SDL_CONTROLLER_BUTTON_B) {
+            key = Keyboard::Key_Escape;
+        }
+    }
+    if(key == Keyboard::Key_Invalid) {
+        return;
+    }
+    pad.held[button] = key;
+    if(key & Mouse::ButtonBase) {
+        pressMouseButton(Mouse::Button(key), clickCount);
+    } else {
+        padKeyCount[key - Keyboard::KeyBase]++;
+    }
+}
+
+//! Lets go what the button was pressed for, whatever it would stand for now
+void SDL2InputBackend::releasePadButton(GamePad & pad, int button) {
+    const InputKeyId key = pad.held[button];
+    if(key == Keyboard::Key_Invalid) {
+        return;
+    }
+    pad.held[button] = Keyboard::Key_Invalid;
+    if(key & Mouse::ButtonBase) {
+        unclickCount[key - Mouse::ButtonBase]++;
+    } else {
+        padKeyCount[key - Keyboard::KeyBase]--;
+    }
+}
+
+void SDL2InputBackend::releasePadButtons(GamePad & pad) {
+    for(int button = 0; button < SDL_CONTROLLER_BUTTON_MAX; button++) {
+        releasePadButton(pad, button);
+    }
+}
+
+float SDL2InputBackend::getPadAxis(GamePad & pad, SDL_GameControllerAxis axis) {
+    const Sint16 value = SDL_GameControllerGetAxis(pad.controller, axis);
+    if(pad.axisStale[axis]) {
+        if(value == pad.staleValue[axis]) {
+            return 0.f;
+        }
+        pad.axisStale[axis] = false;
+    }
+    return std::max(float(value) / 32767.f, -1.f);
+}
+
+/*!
+ * The dead zone is a circle and the way after it starts from 0: with a dead zone for each axis a stick
+ * snapped to the axes, and never got to its full speed.
+ */
+static Vec2f shapeStick(const Vec2f & stick, float deadZone) {
+    const float length = glm::length(stick);
+    if(length <= deadZone) {
+        return Vec2f(0.f);
+    }
+    return stick * (std::min((length - deadZone) / (stickFullPush - deadZone), 1.f) / length);
+}
+
+//! Reads the sticks and the triggers as they are now, so that none is left pushed with its gamepad gone
+void SDL2InputBackend::updateGamePads() {
+
+    if(!m_pads.empty()) {
+        SDL_GameControllerUpdate();
+    }
+
+    // Of more gamepads the stick pushed the most counts
+    Vec2f move(0.f);
+    Vec2f look(0.f);
+    float triggers[2] = { 0.f, 0.f };
+    for(GamePad & pad : m_pads) {
+        const Vec2f left(getPadAxis(pad, SDL_CONTROLLER_AXIS_LEFTX), -getPadAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
+        const Vec2f right(getPadAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX), getPadAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
+        if(glm::length(left) > glm::length(move)) {
+            move = left;
+        }
+        if(glm::length(right) > glm::length(look)) {
+            look = right;
+        }
+        triggers[0] = std::max(triggers[0], getPadAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT));
+        triggers[1] = std::max(triggers[1], getPadAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT));
+    }
+
+    m_moveStick = shapeStick(move, moveStickDeadZone);
+    m_lookStick = shapeStick(look, lookStickDeadZone);
+    if(m_lookStick != Vec2f(0.f)) {
+        // It moves the cursor, or the view as the mouse does
+        cursorInWindow = true;
+    }
+
+    // The triggers are the right and the left mouse button
+    for(size_t i = 0; i < std::size(triggers); i++) {
+        if(!triggerHeld[i] && triggers[i] > triggerPress) {
+            triggerHeld[i] = true;
+            pressMouseButton(triggerToArxButton[i], clickCount);
+        } else if(triggerHeld[i] && triggers[i] < triggerRelease) {
+            triggerHeld[i] = false;
+            unclickCount[triggerToArxButton[i] - Mouse::ButtonBase]++;
         }
     }
 }
 
-bool SDL2InputBackend::connectGamePad(int deviceId){
-    m_pad = SDL_GameControllerOpen(deviceId);
-    const char *controllername = SDL_GameControllerNameForIndex(deviceId);
-    controllername = (controllername != NULL ? controllername : "NULL");
-    LogInfo << "Detected controller: " << controllername;
-    return m_pad!= nullptr;
-}
-
-void SDL2InputBackend::destroyGamePad(){
-    if (m_pad){
-        SDL_GameControllerClose(m_pad);
-        m_pad = nullptr;
+void SDL2InputBackend::destroyGamePads() {
+    for(GamePad & pad : m_pads) {
+        releasePadButtons(pad);
+        SDL_GameControllerClose(pad.controller);
     }
+    m_pads.clear();
 }
 
-void SDL2InputBackend::rescanGameControllers(){
-    destroyGamePad();
-    SDL_GameControllerUpdate();
-    int numJoysticks = SDL_NumJoysticks();
-    int virtualControllerIndex = -1;
+//! Opens the gamepads that are new and closes those that are gone, the others keep what is held on them
+void SDL2InputBackend::rescanGameControllers() {
 
-    for (int i = 0; i < numJoysticks; i++) {
-        if(SDL_JoystickIsVirtual(i)){
-            virtualControllerIndex = i;
-            break;
+    for(size_t i = m_pads.size(); i-- > 0;) {
+        if(!SDL_GameControllerGetAttached(m_pads[i].controller)) {
+            releasePadButtons(m_pads[i]);
+            SDL_GameControllerClose(m_pads[i].controller);
+            m_pads.erase(m_pads.begin() + ptrdiff_t(i));
         }
     }
 
-    for (int jidx = 0; jidx < numJoysticks; ++jidx) {
-        if (virtualControllerIndex!=-1 && jidx!=virtualControllerIndex){
+    const int numJoysticks = SDL_NumJoysticks();
+    for(int device = 0; device < numJoysticks; device++) {
+        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
+        if(!SDL_IsGameController(device)
+           || std::any_of(m_pads.begin(), m_pads.end(), [id](const GamePad & pad) { return pad.id == id; })) {
             continue;
         }
-        if (SDL_IsGameController(jidx) && connectGamePad(jidx)) {
-            break;
+        SDL_GameController * controller = SDL_GameControllerOpen(device);
+        if(!controller) {
+            LogWarning << "Could not open controller: " << SDL_GetError();
+            continue;
         }
+        const char * name = SDL_GameControllerName(controller);
+        LogInfo << "Detected controller: " << (name ? name : "NULL");
+        GamePad pad = { };
+        pad.controller = controller;
+        pad.id = id;
+        std::fill_n(pad.held, std::size(pad.held), InputKeyId(Keyboard::Key_Invalid));
+        m_pads.push_back(pad);
     }
 }
 
@@ -578,6 +698,19 @@ void SDL2InputBackend::onEvent(const SDL_Event & event) {
             rescanGameControllers();
             break;
         }
+
+        case SDL_APP_WILLENTERBACKGROUND: {
+            // What is let go in the background is not reported
+            for(GamePad & pad : m_pads) {
+                releasePadButtons(pad);
+                for(int axis = 0; axis < SDL_CONTROLLER_AXIS_MAX; axis++) {
+                    pad.staleValue[axis] = SDL_GameControllerGetAxis(pad.controller, SDL_GameControllerAxis(axis));
+                    pad.axisStale[axis] = true;
+                }
+            }
+            break;
+        }
+
         case SDL_WINDOWEVENT: {
             if(event.window.event == SDL_WINDOWEVENT_ENTER) {
                 cursorInWindow = true;
@@ -612,42 +745,24 @@ void SDL2InputBackend::onEvent(const SDL_Event & event) {
 
         case SDL_CONTROLLERBUTTONDOWN:
         case SDL_CONTROLLERBUTTONUP: {
-            int key = event.cbutton.button;
-            if(key < int(std::size(padToArxKey)) && padToArxKey[key] != Keyboard::Key_Invalid) {
-                Keyboard::Key arxkey = padToArxKey[key];
-                if(m_textHandler && event.cbutton.state == SDL_PRESSED) {
-                    KeyModifiers mod = { 0, 0, 0, 0, 0 };
-                    if(m_textHandler->keyPressed(arxkey, mod))
-                        break;
-                }
-                keyStates[arxkey - Keyboard::KeyBase] = (event.cbutton.state == SDL_PRESSED);
-            } else {
-                LogWarning << "Unmapped SDL controller button: " << int(key);
+            const int button = event.cbutton.button;
+            auto pad = std::find_if(m_pads.begin(), m_pads.end(), [&event](const GamePad & other) {
+                return other.id == event.cbutton.which;
+            });
+            if(pad == m_pads.end() || button >= SDL_CONTROLLER_BUTTON_MAX) {
+                break;
             }
-            break;
-        }
-
-        case SDL_CONTROLLERAXISMOTION: {
-            const int axis = event.caxis.axis;
-            if(axis >= 0 && axis < SDL_CONTROLLER_AXIS_MAX) {
-                const float oldVal = currentAxis[axis];
-                const float newVal = static_cast<float>(glm::clamp(int(event.caxis.value), -32767, 32767)) / 32767.0f;
-                if(axis == SDL_CONTROLLER_AXIS_LEFTX || axis == SDL_CONTROLLER_AXIS_LEFTY) {
-                    // left stick controls movement keys
-                    keyStates[moveAxisToArxKey[axis][0] - Keyboard::KeyBase] = (newVal < -axisDeadzone[axis]);
-                    keyStates[moveAxisToArxKey[axis][1] - Keyboard::KeyBase] = (newVal >  axisDeadzone[axis]);
-                } else if(axis == SDL_CONTROLLER_AXIS_RIGHTX || axis == SDL_CONTROLLER_AXIS_RIGHTY) {
-                    currentAxis[axis] = newVal;
-                    // right stick controls mouse
-                    cursorInWindow = true;
-                } else if(axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
-                    // triggers control left and right mouse buttons
-                    const size_t i = triggerToArxButton[axis - SDL_CONTROLLER_AXIS_TRIGGERLEFT] - Mouse::ButtonBase;
-                    clickCount[i] += (oldVal < axisDeadzone[axis] && newVal > axisDeadzone[axis]);
-                    unclickCount[i] += (oldVal > axisDeadzone[axis] && newVal < axisDeadzone[axis]);
-                }
-                currentAxis[axis] = newVal;
+            if(event.cbutton.state != SDL_PRESSED) {
+                releasePadButton(*pad, button);
+                break;
             }
+            if(m_textHandler && padToArxKey[button] != Keyboard::Key_Invalid) {
+                KeyModifiers mod = { 0, 0, 0, 0, 0 };
+                if(m_textHandler->keyPressed(padToArxKey[button], mod)) {
+                    break;
+                }
+            }
+            pressPadButton(*pad, button);
             break;
         }
 
@@ -731,27 +846,9 @@ void SDL2InputBackend::onEvent(const SDL_Event & event) {
                     unclicks = deferredUnclickCount;
                 }
 
-                extern bool allowDrop;
-                int buttonCode = sdlToArxButton[button];
-                bool custActionKeyWasPressed = false;
-                for (int key : config.actions[CONTROLS_CUST_ACTION].key) {
-                    if (buttonCode == key){
-                        custActionKeyWasPressed = true;
-                        break;
-                    }
-                }
-                
-#endif                
-                if(event.button.state == SDL_PRESSED) {
-#ifdef ANDROID                    
-                    extern Entity * g_draggedEntity;
-                    bool invokeDropEvent = g_draggedEntity && !BLOCK_PLAYER_CONTROLS && 
-                            PLAYER_INTERFACE_SHOW && custActionKeyWasPressed;
-                    if (invokeDropEvent){
-                        allowDrop = true;
-                    }
 #endif
-                    clicks[i]++;
+                if(event.button.state == SDL_PRESSED) {
+                    pressMouseButton(sdlToArxButton[button], clicks);
                 } else {
                     unclicks[i]++;
                 }

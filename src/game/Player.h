@@ -272,6 +272,7 @@ struct ARXCHARACTER {
 	SpellType m_selectedInstantSpell;
 	PlayerMovement m_currentMovement;
 	PlayerMovement m_lastMovement;
+	float m_walkSpeed; //!< Share of the full speed, below 1 with a gamepad's stick pushed only part of its way
 	bool onfirmground;
 	
 	Color3f m_torchColor;
@@ -356,6 +357,7 @@ struct ARXCHARACTER {
 		, size(0.f)
 		, falling(false)
 		, doingmagic(0)
+		, m_walkSpeed(1.f)
 		, onfirmground(false)
 		, torch(nullptr)
 		, m_bowAimRatio(0.f)

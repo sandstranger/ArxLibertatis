@@ -935,6 +935,21 @@ void ArxGame::managePlayerControls() {
 			MOVE_PRECEDENCE = 0;
 		}
 		
+		/*
+		 * A stick points everywhere, not only in the eight directions above, and the further it is
+		 * pushed the faster it walks. Those directions still choose the animation.
+		 */
+		const Vec2f stick = GInput->getMoveStick();
+		const float push = glm::length(stick);
+		if(push > 0.f && (tm.x != 0.f || tm.z != 0.f) && !coop::strafeIsTurn()) {
+			const float yaw = player.angle.getYaw();
+			const Vec3f direction = angleToVectorXZ(yaw) * stick.y + angleToVectorXZ(yaw - 90.f) * stick.x;
+			const float distance = glm::length(getXZ(tm)) / push;
+			tm.x = direction.x * distance;
+			tm.z = direction.z * distance;
+			player.m_walkSpeed = push;
+		}
+		
 		g_moveto = player.pos + tm;
 	}
 	

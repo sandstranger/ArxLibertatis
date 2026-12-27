@@ -342,6 +342,8 @@ Input::Input()
 	, m_mouseAcceleration(0)
 	, m_invertMouseY(false)
 	, iWheelDir(0)
+	, m_moveStick(0.f)
+	, m_oldMoveStick(0.f)
 	, iKeyId(-1)
 {
 	setMouseSensitivity(2);
@@ -432,9 +434,24 @@ void Input::setMousePosAbs(const Vec2s & mousePos) {
 	m_lastMousePosition = iMouseA = mousePos;
 }
 
+/*
+ * What a fully pushed right stick does in a second, whatever the frame rate: the view moves like with
+ * this much mouse movement (the sensitivity applies to both), the cursor by this many screen heights.
+ */
+static const float g_stickLookSpeed = 2040.f;
+static const float g_stickCursorSpeed = 0.95f;
+
 void Input::update(float time) {
 
 	backend->update();
+	
+	m_oldMoveStick = m_moveStick;
+	m_moveStick = backend->getMoveStick();
+	
+	const Vec2f lookStick = backend->getLookStick() * (time * 0.001f);
+	if(m_mouseMode == Mouse::Absolute && lookStick != Vec2f(0.f)) {
+		backend->moveCursor(lookStick * (g_stickCursorSpeed * float(mainApp->getWindow()->getSize().y)));
+	}
 
 	bool keyJustPressed = false;
 	iKeyId = -1;
@@ -564,6 +581,8 @@ void Input::update(float time) {
 				m_lastMousePosition = newMousePosition;
 			}
 		}
+		
+		m_mouseMovement += lookStick * g_stickLookSpeed;
 		
 		// Use the sensitivity config value to adjust relative mouse mouvements
 		m_mouseMovement *= m_mouseSensitivity;
@@ -831,10 +850,45 @@ int Input::getMouseButtonClicked() const {
 
 bool g_gameActionsSuppressed = false;
 
+//! Does the left stick press this action? It walks in eight directions for those who only know keys
+static bool isStickAction(const Vec2f & stick, ControlAction actionId) {
+	
+	const float border = glm::length(stick) * 0.3826834f; // sin(22.5 degrees)
+	
+	switch(actionId) {
+		case CONTROLS_CUST_WALKFORWARD:  return stick.y > border;
+		case CONTROLS_CUST_WALKBACKWARD: return stick.y < -border;
+		case CONTROLS_CUST_STRAFELEFT:   return stick.x < -border;
+		case CONTROLS_CUST_STRAFERIGHT:  return stick.x > border;
+		default: return false;
+	}
+	
+}
+
+Vec2f Input::getMoveStick() const {
+	
+	if(g_gameActionsSuppressed) {
+		return Vec2f(0.f);
+	}
+	
+	for(ControlAction actionId : { CONTROLS_CUST_WALKFORWARD, CONTROLS_CUST_WALKBACKWARD,
+	                               CONTROLS_CUST_STRAFELEFT, CONTROLS_CUST_STRAFERIGHT }) {
+		if(!isStickAction(m_moveStick, actionId) && actionPressed(actionId)) {
+			return Vec2f(0.f);
+		}
+	}
+	
+	return m_moveStick;
+}
+
 bool Input::actionNowPressed(ControlAction actionId) const {
 
 	if(g_gameActionsSuppressed) {
 		return false;
+	}
+
+	if(isStickAction(m_moveStick, actionId) && !isStickAction(m_oldMoveStick, actionId)) {
+		return true;
 	}
 
 	for(size_t j = 0; j < std::size(config.actions[actionId].key); j++) {
@@ -885,6 +939,10 @@ bool Input::actionPressed(ControlAction actionId) const {
 
 	if(actionId == CONTROLS_CUST_USE || actionId == CONTROLS_CUST_ACTION) {
 		return false;
+	}
+	
+	if(isStickAction(m_moveStick, actionId)) {
+		return true;
 	}
 	
 	for(size_t j = 0; j < std::size(config.actions[actionId].key); j++) {
@@ -984,6 +1042,10 @@ bool Input::actionNowReleased(ControlAction actionId) const {
 
 	if(g_gameActionsSuppressed) {
 		return false;
+	}
+
+	if(!isStickAction(m_moveStick, actionId) && isStickAction(m_oldMoveStick, actionId)) {
+		return true;
 	}
 
 	for(size_t j = 0; j < std::size(config.actions[actionId].key); j++) {

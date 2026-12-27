@@ -663,7 +663,8 @@ static bool HandleGameFlowTransitions() {
 		return false;
 	}
 
-	if(GInput->isAnyKeyPressed()) {
+	// (the A button of a gamepad is a click outside of the game)
+	if(GInput->isAnyKeyPressed() || GInput->getMouseButtonNowPressed(Mouse::Button_0)) {
 		ARXmenu.requestMode(Mode_MainMenu);
 		ARX_MENU_Launch(false);
 		GameFlow::setTransition(GameFlow::InGame);

@@ -1564,8 +1564,12 @@ void EERIEDrawAnimQuatUpdate(EERIE_3DOBJ * eobj,
 	if(time > 0) {
 		for(size_t count = 0; count < MAX_ANIM_LAYERS; count++) {
 			AnimLayer & layer = animlayer[count];
-			if(layer.cur_anim)
-				PrepareAnim(layer, time, io);
+			if(layer.cur_anim) {
+				// The legs keep up with a player who walks slower with a gamepad's stick
+				const bool slowWalk = count == 0 && io && io == entities.player() && player.m_walkSpeed < 1.f
+				                      && (layer.flags & EA_LOOP);
+				PrepareAnim(layer, slowWalk ? AnimationDuration(time * player.m_walkSpeed) : time, io);
+			}
 		}
 	}
 	

@@ -25,6 +25,7 @@
 #include "input/Keyboard.h"
 #include "input/Mouse.h"
 #include "math/Types.h"
+#include "math/Vector.h"
 
 
 class TextInputHandler;
@@ -45,6 +46,14 @@ public:
 	virtual void getMouseButtonClickCount(int buttonId, int & _iNumClick, int & _iNumUnClick) const = 0;
 	//! true if the mouse button presses of this frame come from a finger tapping a touch screen
 	virtual bool isTouchTap() const { return false; }
+	//! Move the visible cursor, the parts of pixels are kept for the next call
+	virtual void moveCursor(const Vec2f & /* pixels */) { }
+	
+	// Gamepad
+	//! Left stick: x to the right, y forward, its length from 0 (at rest) to 1 (fully pushed) in every direction
+	virtual Vec2f getMoveStick() const { return Vec2f(0.f); }
+	//! Right stick: x to the right, y down, its length as that of the left one
+	virtual Vec2f getLookStick() const { return Vec2f(0.f); }
 	
 	// Keyboard
 	virtual bool isKeyboardKeyPressed(int keyId) const = 0;

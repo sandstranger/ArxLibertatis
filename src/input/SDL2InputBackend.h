@@ -22,10 +22,12 @@
 
 #include <stddef.h>
 #include <string>
+#include <vector>
 
 #include <SDL.h>
 
 #include "input/InputBackend.h"
+#include "input/InputKey.h"
 #include "input/Keyboard.h"
 #include "input/Mouse.h"
 #include "input/TextInput.h"
@@ -51,6 +53,11 @@ public:
 #ifdef ANDROID
 	bool isTouchTap() const override;
 #endif
+	void moveCursor(const Vec2f & pixels) override;
+	
+	// Gamepad
+	Vec2f getMoveStick() const override { return m_moveStick; }
+	Vec2f getLookStick() const override { return m_lookStick; }
 	
 	// Keyboard
 	bool isKeyboardKeyPressed(int keyId) const override;
@@ -59,11 +66,22 @@ public:
 	std::string getKeyName(Keyboard::Key key) const override;
 	
 	void onEvent(const SDL_Event & event);
-    void destroyGamePad();
+    void destroyGamePads();
     void rescanGameControllers();
     
 private:
-    SDL_GameController * m_pad;
+    // Every connected gamepad is used, the launcher's on-screen sticks (a virtual one) too
+    struct GamePad {
+        SDL_GameController * controller;
+        SDL_JoystickID id;
+        // The key or the mouse button each held button stands for, Keyboard::Key_Invalid if there is none
+        InputKeyId held[SDL_CONTROLLER_BUTTON_MAX];
+        // Where the axes were when the app went to the background: SDL is not told of a stick let go there, an axis
+        // does not count until it moves
+        bool axisStale[SDL_CONTROLLER_AXIS_MAX];
+        Sint16 staleValue[SDL_CONTROLLER_AXIS_MAX];
+    };
+    std::vector<GamePad> m_pads;
     SDL2Window * m_window;
 	
 	TextInputHandler * m_textHandler;
@@ -97,12 +115,19 @@ private:
 	bool touchTap;
 #endif
 
-    float currentAxis[SDL_CONTROLLER_AXIS_MAX];
-    float axisDeadzone[SDL_CONTROLLER_AXIS_MAX];
-    float axisScale[SDL_CONTROLLER_AXIS_MAX];
+    // How many buttons of the gamepads hold each key, apart from the keyboard's own state
+    unsigned padKeyCount[Keyboard::KeyCount];
+    bool triggerHeld[2];
+    Vec2f m_moveStick;
+    Vec2f m_lookStick;
+    Vec2f cursorRemainder;
 
-    bool connectGamePad(int deviceId);
-    void joystickToMouse(const Vec2i & winSize);
+    void updateGamePads();
+    float getPadAxis(GamePad & pad, SDL_GameControllerAxis axis);
+    void pressPadButton(GamePad & pad, int button);
+    void releasePadButton(GamePad & pad, int button);
+    void releasePadButtons(GamePad & pad);
+    void pressMouseButton(Mouse::Button button, size_t * clicks);
 };
 
 #endif // ARX_INPUT_SDL2INPUTBACKEND_H

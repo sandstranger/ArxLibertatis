@@ -2213,6 +2213,7 @@ void ARX_PLAYER_Frame_Update()
 
 	// Reset current movement flags
 	player.m_currentMovement = 0;
+	player.m_walkSpeed = 1.f;
 
 	// Updates player angles to desired angles
 	player.angle = player.desiredangle;
@@ -2555,7 +2556,7 @@ static void PlayerMovementIterate(float DeltaTime) {
 				}
 			}
 			
-			impulse *= scale / glm::length(impulse) * jump_mul;
+			impulse *= scale / glm::length(impulse) * jump_mul * player.m_walkSpeed;
 		}
 		
 		if(player.jumpphase != NotJumping) {
@@ -2612,11 +2613,15 @@ static void PlayerMovementIterate(float DeltaTime) {
 		}
 		player.physics.velocity.x *= dampen;
 		player.physics.velocity.z *= dampen;
-		if(glm::abs(player.physics.velocity.x) < 0.001f) {
-			player.physics.velocity.x = 0;
-		}
-		if(glm::abs(player.physics.velocity.z) < 0.001f) {
-			player.physics.velocity.z = 0;
+		if(impulse == Vec3f(0.f)) {
+			// Only to come to a stop: a slow walk gains less than this in a short frame, on the smaller
+			// axis at least, and never got going or turned towards the other axis
+			if(glm::abs(player.physics.velocity.x) < 0.001f) {
+				player.physics.velocity.x = 0;
+			}
+			if(glm::abs(player.physics.velocity.z) < 0.001f) {
+				player.physics.velocity.z = 0;
+			}
 		}
 		
 		// Apply attraction
