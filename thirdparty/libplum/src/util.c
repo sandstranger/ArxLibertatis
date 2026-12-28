@@ -74,6 +74,23 @@ static char *xml_remove_attributes(const char *str) {
     return str2;
 }
 
+// Position in str of the character number offset of xml_remove_attributes(str)
+static const char *xml_original_position(const char *str, size_t offset) {
+	bool inside_tag = false;
+	bool skip_chars = false;
+	for (; *str != '\0'; str++) {
+		if (*str == '<')
+			inside_tag = true;
+		else if (*str == ' ' && inside_tag)
+			skip_chars = true;
+		else if (*str == '>')
+			inside_tag = skip_chars = false;
+		if (!skip_chars && offset-- == 0)
+			break;
+	}
+	return str;
+}
+
 const char *my_find(const char *str, const char *before, bool case_insensitive) {
 	return case_insensitive ? my_stristr(str, before) : strstr(str, before);
 }
@@ -177,9 +194,11 @@ const char *xml_find_matching_child(const char *str, const char *tag, const char
 				child_end = end;
 
 			if (strncmp(child_value, child_pos, child_end - child_pos) == 0) {
-                free(str2);
-				return pos;
-            }
+				// str2 goes away: the same place in str, which the caller keeps
+				const char *result = xml_original_position(str, (size_t)(pos - str2));
+				free(str2);
+				return result;
+			}
 		}
 	}
     free(str2);

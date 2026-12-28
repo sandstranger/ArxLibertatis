@@ -43,6 +43,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 #include "io/SaveBlock.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <utility>
 
@@ -103,7 +104,7 @@ bool SaveBlock::File::loadOffsets(std::istream & handle, u32 version) {
 	if(version < SAV_VERSION_DEFLATE && nChunks == 0) {
 		nChunks = 1;
 	}
-	chunks.resize(nChunks);
+	chunks.clear();
 	
 	if(version < SAV_VERSION_DEFLATE) {
 		// ignored
@@ -136,8 +137,10 @@ bool SaveBlock::File::loadOffsets(std::istream & handle, u32 version) {
 			return false;
 		}
 		
-		chunks[i].size = chunkSize;
-		chunks[i].offset = chunkOffset;
+		// (one by one: the number is not to be trusted before they have been read)
+		chunks.emplace_back();
+		chunks.back().size = chunkSize;
+		chunks.back().offset = chunkOffset;
 	}
 	
 	storedSize = size;
@@ -182,6 +185,15 @@ std::string SaveBlock::File::loadData(std::istream & handle, std::string_view na
 	LogDebug("Loading " << name << ' ' << storedSize << "b in " << chunks.size() << " chunks, "
 	         << compressionName() << " -> " << int(uncompressedSize) << "b");
 	
+	// The sizes of a damaged file can be anything: no memory for more than it can hold (deflate packs 1032 to 1)
+	handle.clear();
+	handle.seekg(0, std::istream::end);
+	const u64 fileSize = u64(std::max(std::streamoff(handle.tellg()), std::streamoff(0)));
+	if(storedSize > fileSize || (uncompressedSize != size_t(-1) && uncompressedSize / 1040 > storedSize)) {
+		LogError << "Damaged save file: bad size of " << name;
+		return std::string();
+	}
+	
 	std::string buffer;
 	buffer.resize(storedSize);
 	char * p = buffer.data();
@@ -190,6 +202,12 @@ std::string SaveBlock::File::loadData(std::istream & handle, std::string_view na
 		handle.seekg(chunk.offset + 4);
 		handle.read(p, chunk.size);
 		p += chunk.size;
+	}
+	
+	if(handle.fail()) {
+		LogError << "Damaged save file: could not read " << name;
+		handle.clear();
+		return std::string();
 	}
 	
 	arx_assert(p == buffer.data() + storedSize);
@@ -316,6 +334,14 @@ bool SaveBlock::loadFileTable() {
 		
 		if(!file.loadOffsets(m_handle, version)) {
 			return false;
+		}
+		
+		// All data is in front of the table: a chunk elsewhere would have the next save written there
+		for(const File::Chunk & chunk : file.chunks) {
+			if(chunk.offset > m_totalSize || chunk.size > m_totalSize - chunk.offset) {
+				LogError << "Bad position of a file in the save";
+				return false;
+			}
 		}
 		
 		m_usedSize += file.storedSize, m_chunkCount += file.chunks.size();

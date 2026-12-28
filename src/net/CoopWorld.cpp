@@ -1613,7 +1613,7 @@ void applyWorldFx(Reader & reader) {
 			float volume = reader.getFloat();
 			float power = reader.getFloat();
 			Vec3f pos = reader.getVec3f();
-			if(reader.ok()) {
+			if(reader.ok() && mat1 < MAX_MATERIALS && mat2 < MAX_MATERIALS) {
 				ARX_SOUND_PlayCollision(Material(mat1), Material(mat2), volume, power, pos, nullptr);
 			}
 			break;
@@ -1735,7 +1735,7 @@ void readGlobalState(Reader & reader) {
 	}
 
 	std::vector<SCRIPT_VAR> received;
-	received.reserve(variableCount);
+	received.reserve(std::min<size_t>(variableCount, reader.remaining()));
 
 	for(u32 i = 0; i < variableCount && reader.ok(); i++) {
 		SCRIPT_VAR variable;

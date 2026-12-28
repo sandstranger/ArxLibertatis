@@ -52,6 +52,10 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 MapLevel getMapLevelForArea(AreaId area) {
 	
+	if(!area) {
+		return MapLevel(0);
+	}
+	
 	switch(u32(area)) {
 		case 0:
 		case 8:

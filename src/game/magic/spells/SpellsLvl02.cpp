@@ -381,7 +381,7 @@ void HarmSpell::Update() {
 	
 	float scaley = 90.f;
 	float offset = 60.f;
-	if(m_caster != EntityHandle_Player) {
+	if(m_caster != EntityHandle_Player && entities.get(m_caster)) { // (a script can cast it for nobody)
 		scaley = glm::abs(entities[m_caster]->physics.cyl.height * (1.0f / 2)) + 30.f;
 		offset = -scaley;
 	}

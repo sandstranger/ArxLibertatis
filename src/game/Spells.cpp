@@ -1068,6 +1068,24 @@ bool ARX_SPELLS_Launch(SpellType typ, Entity & source, SpellcastFlags flags, lon
 
 
 /*!
+ * Spells that sit on their target and follow it: they end with it. The caster can still be there when somebody
+ * else has killed and removed the target.
+ */
+static bool hasLostTarget(const Spell & spell) {
+	switch(spell.m_type) {
+		case SPELL_ARMOR:
+		case SPELL_LOWER_ARMOR:
+		case SPELL_SPEED:
+		case SPELL_LEVITATE:
+		case SPELL_CURE_POISON:
+		case SPELL_REPEL_UNDEAD:
+			return !entities.get(spell.m_target);
+		default:
+			return false;
+	}
+}
+
+/*!
  * \brief Updates all currently working spells.
  */
 void ARX_SPELLS_Update() {
@@ -1087,7 +1105,7 @@ void ARX_SPELLS_Update() {
 		
 		spell.m_elapsed += g_gameTime.lastFrameDuration();
 		
-		if(spell.m_hasDuration && spell.m_elapsed > spell.m_duration) {
+		if((spell.m_hasDuration && spell.m_elapsed > spell.m_duration) || hasLostTarget(spell)) {
 			SPELLEND_Notify(spell);
 			spell.End();
 			damageClearSpell(&spell);

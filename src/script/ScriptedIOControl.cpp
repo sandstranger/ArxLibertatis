@@ -146,6 +146,9 @@ public:
 		ioo->angle = last_angle;
 		TREATZONE_AddIO(ioo);
 		
+		// Put onto a stack of the same items it is gone
+		const EntityHandle newIndex = ioo->index();
+		
 		// Check that the init script didn't put the item anywhere
 		bool reInsert = (!ioo->owner() || ioo->owner() == oldOwner) && !isEquippedByPlayer(ioo);
 		
@@ -184,7 +187,7 @@ public:
 		 * re-insert above put it in someone's pack, announcing it as a spawn
 		 * would drop a second copy on the floor at the other end.
 		 */
-		if(ioo->show == SHOW_FLAG_IN_SCENE && !locateInInventories(ioo)) {
+		if(entities.get(newIndex) == ioo && ioo->show == SHOW_FLAG_IN_SCENE && !locateInInventories(ioo)) {
 			coop::announceSpawn(*ioo);
 		}
 

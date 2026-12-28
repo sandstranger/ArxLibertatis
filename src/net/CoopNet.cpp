@@ -1064,7 +1064,7 @@ void receiveAvatar(Reader & reader) {
 	remote.combat = combat;
 	remote.invisibility = invisibility;
 	remote.skin = skin;
-	remote.bodyKind = bodyKind;
+	remote.bodyKind = (bodyKind < BodyKindCount) ? bodyKind : static_cast<u8>(BodyHuman);
 	remote.weapon = std::move(weapon);
 	remote.helmet = std::move(helmet);
 	remote.armour = std::move(armour);
@@ -1405,7 +1405,8 @@ void handleMessage(const u8 * data, size_t size) {
 		case MsgWorldBegin: {
 			g_session.incomingExpected = reader.getU32();
 			g_session.incoming.clear();
-			g_session.incoming.reserve(g_session.incomingExpected);
+			// The size is the sender's word: only a hint, what arrives decides
+			g_session.incoming.reserve(std::min<size_t>(g_session.incomingExpected, 16 * 1024 * 1024));
 			break;
 		}
 

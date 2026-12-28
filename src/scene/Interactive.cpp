@@ -1927,25 +1927,27 @@ void UpdateCameras() {
 			}
 			
 			long last = ARX_PATHS_Interpolate(aup, &entity.pos);
-			if(aup->lastWP != last) {
+			if(long lastWP = aup->lastWP; lastWP != last) {
+				// The scripts can take the path away or give another one: nothing of it is used after the events
+				const size_t count = aup->path->pathways.size();
+				aup->lastWP = last;
 				if(last == -2) {
-					std::string waypoint = std::to_string(aup->path->pathways.size() - 1);
+					std::string waypoint = std::to_string(count - 1);
 					SendIOScriptEvent(nullptr, &entity, SM_WAYPOINT, waypoint);
 					SendIOScriptEvent(nullptr, &entity, ScriptEventName("waypoint" + waypoint));
 					SendIOScriptEvent(nullptr, &entity, SM_PATHEND);
 				} else {
-					long ii = aup->lastWP + 1;
+					long ii = lastWP + 1;
 					if(ii < 0 || ii > last) {
 						ii = 0;
 					}
 					std::string waypoint = std::to_string(ii);
 					SendIOScriptEvent(nullptr, &entity, SM_WAYPOINT, waypoint);
 					SendIOScriptEvent(nullptr, &entity, ScriptEventName("waypoint" + waypoint));
-					if(size_t(ii) == aup->path->pathways.size()) {
+					if(size_t(ii) == count) {
 						SendIOScriptEvent(nullptr, &entity, SM_PATHEND);
 					}
 				}
-				aup->lastWP = last;
 			}
 			
 			if(entity.damager_damages > 0 && entity.show == SHOW_FLAG_IN_SCENE) {

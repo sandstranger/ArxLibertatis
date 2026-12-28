@@ -49,6 +49,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 #include <cstdlib>
 #include <cstdio>
+#include <cstddef>
 #include <algorithm>
 #include <vector>
 
@@ -152,7 +153,8 @@ static void releaseSpeech(Speech & speech) {
 
 void ARX_SPEECH_ReleaseIOSpeech(const Entity & entity) {
 	
-	if(auto it = getSpeechItForEntity(entity); it != g_speech.end()) {
+	// A script resumed at the end of a line can have added another one for the same speaker
+	for(auto it = getSpeechItForEntity(entity); it != g_speech.end(); it = getSpeechItForEntity(entity)) {
 		releaseSpeech(*it);
 		util::unordered_erase(g_speech, it);
 	}
@@ -177,14 +179,21 @@ void ARX_SPEECH_Reset() {
 	
 }
 
-static void endSpeech(Speech & speech) {
+/*!
+ * Remove a speech and go on with the script that waits for its end.
+ *
+ * The script can start and end speeches itself: the finished one has to be out of the list before that,
+ * and no iterator, index or reference into the list is good afterwards.
+ */
+static void endSpeech(std::vector<Speech>::iterator speech) {
 	
-	Entity * scriptEntity = speech.scriptEntity;
-	const EERIE_SCRIPT * script = speech.script;
-	size_t scriptPos = speech.scriptPos;
-	bool forPartner = speech.forPartner;
+	Entity * scriptEntity = speech->scriptEntity;
+	const EERIE_SCRIPT * script = speech->script;
+	size_t scriptPos = speech->scriptPos;
+	bool forPartner = speech->forPartner;
 
-	releaseSpeech(speech);
+	releaseSpeech(*speech);
+	util::unordered_erase(g_speech, speech);
 
 	if(script) {
 		arx_assert(ValidIOAddress(scriptEntity));
@@ -198,8 +207,7 @@ static void endSpeech(Speech & speech) {
 void ARX_SPEECH_ClearIOSpeech(const Entity & entity) {
 	
 	if(auto it = getSpeechItForEntity(entity); it != g_speech.end()) {
-		endSpeech(*it);
-		util::unordered_erase(g_speech, it);
+		endSpeech(it);
 	}
 	
 }
@@ -303,7 +311,9 @@ void ARX_SPEECH_Update() {
 		ARX_CONVERSATION_CheckAcceleratedSpeech();
 	}
 	
-	for(Speech & speech : g_speech) {
+	for(size_t i = 0; i < g_speech.size(); ) {
+		
+		Speech & speech = g_speech[i];
 		
 		arx_assert(ValidIOAddress(speech.speaker));
 		
@@ -327,12 +337,13 @@ void ARX_SPEECH_Update() {
 		
 		// checks finished speech
 		if(now >= speech.time_creation + speech.duration) {
-			endSpeech(speech);
+			endSpeech(g_speech.begin() + std::ptrdiff_t(i));
+			continue; // Another one has taken its place
 		}
 		
+		i++;
+		
 	}
-	
-	util::unordered_remove_if(g_speech, [](const Speech & speech) { return !speech.speaker; });
 	
 	if(!cinematicBorder.isActive() || cinematicBorder.CINEMA_DECAL < 100.f) {
 		return;

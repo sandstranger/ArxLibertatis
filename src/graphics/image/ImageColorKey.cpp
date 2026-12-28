@@ -20,6 +20,7 @@
 #include "graphics/image/Image.h"
 
 #include <algorithm>
+#include <cstddef>
 
 /*!
  * Morphological antialisaing algorithm for black-white channels.
@@ -198,7 +199,7 @@ private:
 				newPixel(p, x, y, ix, iy, w, h);
 			}
 			
-			p += sx * dx + sy * dy;
+			p += std::ptrdiff_t(sx * dx + sy * dy);
 		}
 		
 	}

@@ -258,7 +258,9 @@ void ARX_PARTICLES_Spawn_Blood2(const Vec3f & pos, float dmgs, Color col, Entity
 		
 		Vec3f vect = pos - io->_npcdata->last_splat_pos;
 		float dist = glm::length(vect);
-		vect = glm::normalize(vect);
+		if(dist > 0.f) {
+			vect = glm::normalize(vect); // (a second hit at the same place)
+		}
 		long nb = long(dist / 4.f * power);
 		if(nb == 0) {
 			nb = 1;
@@ -758,7 +760,9 @@ void ARX_PARTICLES_Update()  {
 				if((part->m_flags & DELAY_FOLLOW_SOURCE) && target) {
 					part->ov = *part->source;
 					Vec3f vector = (part->ov - target->pos) * Vec3f(1.f, 0.5f, 1.f);
-					vector = glm::normalize(vector);
+					if(vector != Vec3f(0.f)) {
+						vector = glm::normalize(vector);
+					}
 					part->move = vector * Vec3f(18.f, 5.f, 18.f) + arx::randomVec(-0.5f, 0.5f);
 				}
 			}

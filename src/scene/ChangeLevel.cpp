@@ -1385,6 +1385,27 @@ static bool ARX_CHANGELEVEL_Push_IO(const Entity * io, AreaId area) {
 	return ok;
 }
 
+//! Is everything the index of a level counts really in the buffer? Has to be asked before any of it is read.
+static bool isLevelSaveComplete(std::string_view buffer) {
+	
+	if(buffer.size() < sizeof(ARX_CHANGELEVEL_INDEX)) {
+		return false;
+	}
+	
+	const ARX_CHANGELEVEL_INDEX & asi = *reinterpret_cast<const ARX_CHANGELEVEL_INDEX *>(buffer.data());
+	if(asi.nb_inter < 0 || asi.nb_paths < 0 || asi.nb_lights < 0 || asi.ambiances_data_size < 0) {
+		return false;
+	}
+	
+	u64 size = sizeof(ARX_CHANGELEVEL_INDEX);
+	size += u64(asi.nb_inter) * sizeof(ARX_CHANGELEVEL_IO_INDEX);
+	size += u64(asi.nb_paths) * sizeof(ARX_CHANGELEVEL_PATH);
+	size += u64(asi.ambiances_data_size);
+	size += u64(asi.nb_lights) * sizeof(ARX_CHANGELEVEL_LIGHT);
+	
+	return size <= buffer.size();
+}
+
 static const ARX_CHANGELEVEL_INDEX * ARX_CHANGELEVEL_Pop_Index(std::string_view buffer) {
 	
 	const char * dat = buffer.data();
@@ -1745,7 +1766,7 @@ static bool ARX_CHANGELEVEL_Pop_Player(std::string_view target, float angle) {
 		pos += SAVED_KEYRING_SLOT_SIZE;
 	}
 	
-	if(buffer.size() < pos + (asp->Nb_Mapmarkers * sizeof(SavedMapMarkerData))) {
+	if(asp->Nb_Mapmarkers < 0 || buffer.size() < pos + (asp->Nb_Mapmarkers * sizeof(SavedMapMarkerData))) {
 		LogError << "Truncated data";
 		return false;
 	}
@@ -1784,9 +1805,22 @@ static bool ARX_CHANGELEVEL_Pop_Player(std::string_view target, float angle) {
 	return true;
 }
 
-static bool loadScriptVariables(SCRIPT_VARIABLES & var, const char * dat, size_t & pos) {
+static bool loadScriptVariables(SCRIPT_VARIABLES & var, s32 count, const char * dat, size_t & pos, size_t size) {
+	
+	var.clear();
+	if(count < 0 || pos > size || size_t(count) > (size - pos) / sizeof(ARX_CHANGELEVEL_VARIABLE_SAVE)) {
+		LogError << "Bad number of script variables: " << count;
+		return false;
+	}
+	var.resize(size_t(count));
 	
 	for(size_t i = 0; i < var.size(); i++) {
+		
+		if(pos > size || size - pos < sizeof(ARX_CHANGELEVEL_VARIABLE_SAVE)) {
+			LogError << "Truncated script variables";
+			var.resize(i);
+			return false;
+		}
 		
 		const ARX_CHANGELEVEL_VARIABLE_SAVE * avs;
 		avs = reinterpret_cast<const ARX_CHANGELEVEL_VARIABLE_SAVE *>(dat + pos);
@@ -1796,6 +1830,11 @@ static bool loadScriptVariables(SCRIPT_VARIABLES & var, const char * dat, size_t
 		
 		VariableType type = getVariableType(var[i].name);
 		VariableType saved = VariableType(avs->type);
+		if((saved == TYPE_G_TEXT || saved == TYPE_L_TEXT) && !(avs->fval >= 0.f && avs->fval <= float(size - pos))) {
+			LogError << "Bad length of script variable \"" << var[i].name << '"';
+			var.resize(i);
+			return false;
+		}
 		if(type == TYPE_UNKNOWN) {
 			/*
 			 * A variable the format cannot type: a name with an odd first byte, as
@@ -2049,7 +2088,7 @@ static Entity * ARX_CHANGELEVEL_Pop_IO(std::string_view idString, EntityInstance
                 AnimLayer & layer = io->animlayer[k];
 
                 s32 nn = ais.animlayer[k].cur_anim;
-                if(nn == -1) {
+                if(nn < 0 || size_t(nn) >= io->anims.size()) {
                     layer.cur_anim = nullptr;
                 } else {
                     layer.cur_anim = io->anims[nn];
@@ -2111,8 +2150,7 @@ static Entity * ARX_CHANGELEVEL_Pop_IO(std::string_view idString, EntityInstance
             io->m_disabledEvents = DisabledEvents::load(ass.allowevents);
 
             if(ass.nblvar != 0) {
-                io->m_variables.resize(ass.nblvar);
-                scriptLoaded = loadScriptVariables(io->m_variables, dat, pos);
+                scriptLoaded = loadScriptVariables(io->m_variables, ass.nblvar, dat, pos, buffer.size());
             }
 
             ARX_CHANGELEVEL_SCRIPT_SAVE over_ass = readSaveObject<ARX_CHANGELEVEL_SCRIPT_SAVE>(dat, pos, buffer.size());
@@ -2127,8 +2165,7 @@ static Entity * ARX_CHANGELEVEL_Pop_IO(std::string_view idString, EntityInstance
             if(over_ass.nblvar != 0) {
                 LogWarning << "Unexpected override script variables for entity " << io->idString();
                 SCRIPT_VARIABLES variables;
-                variables.resize(over_ass.nblvar);
-                loadScriptVariables(variables, dat, pos);
+                loadScriptVariables(variables, over_ass.nblvar, dat, pos, buffer.size());
                 io->m_variables.insert(io->m_variables.end(), variables.begin(), variables.end());
             }
 
@@ -2513,6 +2550,11 @@ static void ARX_CHANGELEVEL_Pop_Globals() {
 	
 	size_t pos = 0;
 	
+	if(buffer.size() < sizeof(ARX_CHANGELEVEL_SAVE_GLOBALS)) {
+		LogError << "Truncated data: globals";
+		return;
+	}
+	
 	const ARX_CHANGELEVEL_SAVE_GLOBALS * acsg;
 	acsg = reinterpret_cast<const ARX_CHANGELEVEL_SAVE_GLOBALS *>(dat + pos);
 	pos += sizeof(ARX_CHANGELEVEL_SAVE_GLOBALS);
@@ -2522,10 +2564,7 @@ static void ARX_CHANGELEVEL_Pop_Globals() {
 		return;
 	}
 	
-	svar.clear();
-	svar.resize(acsg->nb_globals);
-		
-	bool ret = loadScriptVariables(svar, dat, pos);
+	bool ret = loadScriptVariables(svar, acsg->nb_globals, dat, pos, buffer.size());
 	if(!ret) {
 		LogError << "Error loading globals";
 	}
@@ -2560,6 +2599,11 @@ static bool ARX_CHANGELEVEL_PopLevel(AreaId area, bool reloadflag, std::string_v
 	
 	const ARX_CHANGELEVEL_INDEX * asi;
 	if(!firstTime) {
+		if(!isLevelSaveComplete(levelSave)) {
+			LogError << "Damaged save of area " << u32(area);
+			FORBID_SCRIPT_IO_CREATION = 0;
+			return false;
+		}
 		asi = ARX_CHANGELEVEL_Pop_Index(levelSave);
 		if(asi->version != ARX_GAMESAVE_VERSION) {
 			LogError << "Invalid save version...";
@@ -2721,7 +2765,7 @@ static bool ARX_CHANGELEVEL_Get_Player_LevelData(ARX_CHANGELEVEL_PLAYER_LEVEL_DA
 	return true;
 }
 
-void ARX_CHANGELEVEL_Load(const fs::path & savefile) {
+bool ARX_CHANGELEVEL_Load(const fs::path & savefile) {
 	arx_assert(entities.player());
 	
 	LogInfo << "Loading save " << savefile;
@@ -2745,7 +2789,7 @@ void ARX_CHANGELEVEL_Load(const fs::path & savefile) {
 	progressBarReset();
 	
 	if(!ARX_Changelevel_CurGame_Clear()) {
-		return;
+		return false;
 	}
 	
 	arx_assert(!CURRENT_GAME_FILE.empty());
@@ -2753,14 +2797,14 @@ void ARX_CHANGELEVEL_Load(const fs::path & savefile) {
 	// Copy SavePath to Current Game
 	if(!fs::copy_file(savefile, CURRENT_GAME_FILE)) {
 		LogWarning << "Failed to create copy savegame " << savefile << " to " << CURRENT_GAME_FILE;
-		return;
+		return false;
 	}
 	
 	// Retrieves Player LevelData
 	ARX_CHANGELEVEL_PLAYER_LEVEL_DATA pld;
 	if(!ARX_CHANGELEVEL_Get_Player_LevelData(pld, CURRENT_GAME_FILE) || pld.level < 0) {
 		LogError << "Error Loading Level...";
-		return;
+		return false;
 	}
 	
 	progressBarAdvance(2.f);
@@ -2775,7 +2819,9 @@ void ARX_CHANGELEVEL_Load(const fs::path & savefile) {
 	
 	progressBarAdvance(2.f);
 	LoadLevelScreen();
-	ARX_CHANGELEVEL_PopLevel(AreaId(pld.level), false);
+	if(!ARX_CHANGELEVEL_PopLevel(AreaId(pld.level), false)) {
+		return false;
+	}
 	
 	BLOCK_PLAYER_CONTROLS = false;
 	player.Interface &= ~INTER_COMBATMODE;
@@ -2786,7 +2832,8 @@ void ARX_CHANGELEVEL_Load(const fs::path & savefile) {
 	// Loading a savegame lands us in whatever area that save was in, which is
 	// as much an area change as walking through a door.
 	coop::onAreaLoaded(AreaId(pld.level));
-
+	
+	return true;
 }
 
 bool ARX_CHANGELEVEL_GetInfo(const fs::path & savefile, std::string & name, float & version,

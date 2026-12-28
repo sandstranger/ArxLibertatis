@@ -37,7 +37,7 @@ namespace logger {
         }
         result += ' ' + std::string (file.name) + ':';
         result += "  " + string (str);
-        SDL_Log(result.c_str());
+        SDL_Log("%s", result.c_str());
     }
 
     Backend * Logcat::get() {

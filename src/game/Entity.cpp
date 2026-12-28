@@ -81,6 +81,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "scene/LoadLevel.h"
 
 extern Entity * pIOChangeWeapon;
+extern Entity * LASTSPAWNED;
 
 Entity::Entity(const res::path & classPath, EntityInstance instance)
 	: ioflags(0)
@@ -377,6 +378,10 @@ void Entity::cleanReferences() {
 	
 	if(ioSteal == this) {
 		ioSteal = nullptr;
+	}
+	
+	if(LASTSPAWNED == this) {
+		LASTSPAWNED = nullptr; // ^last_spawned in the scripts
 	}
 	
 	TREATZONE_RemoveIO(this);

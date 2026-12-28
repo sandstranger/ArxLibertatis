@@ -632,6 +632,9 @@ static void AddFixedObjectHalo(const EERIE_FACE & face, const TransformInfo & t,
 	for(long o = 0; o < 3; o++) {
 		Vec3f temporary3D = t.rotation * eobj->vertexlist[face.vid[o]].norm;
 		float power = glm::clamp(1.f - glm::abs(temporary3D.z * 0.5f), 0.f, 1.f);
+		if(!(power > 0.f)) {
+			power = 0.f; // (no normal)
+		}
 		tot += power * 255.f;
 		_ffr[o] = power * 255.f;
 		tvList[o].color = (halo.color * power).toRGB();
@@ -968,6 +971,9 @@ static void AddAnimatedObjectHalo(const HaloInfo & haloInfo, const VertexId * pa
 	for(size_t o = 0; o < 3; o++) {
 		float tttz = glm::abs(eobj->vertexWorldPositions[paf[o]].norm.z) * 0.5f;
 		float power =  glm::clamp((1.f - tttz) * (1.f - invisibility), 0.f, 1.f);
+		if(!(power > 0.f)) {
+			power = 0.f; // (no normal)
+		}
 		tot += power * 255.f;
 		_ffr[o] = power * 255.f;
 		colors[o] = (curhalo->color * power).toRGB();

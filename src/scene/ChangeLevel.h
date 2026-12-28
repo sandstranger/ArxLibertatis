@@ -68,7 +68,8 @@ bool ARX_CHANGELEVEL_StartNew();
 /*!
  * Load a GameSave
  */
-void ARX_CHANGELEVEL_Load(const fs::path & savefile);
+//! \return false if the save is damaged: there is no level then, and nothing to go back to
+bool ARX_CHANGELEVEL_Load(const fs::path & savefile);
 
 bool ARX_CHANGELEVEL_Save(std::string_view name, const fs::path & savefile);
 

@@ -190,7 +190,12 @@ void ARX_LoadGame(const SaveGame & save) {
 	progressBarAdvance();
 	LoadLevelScreen(save.area);
 	
-	ARX_CHANGELEVEL_Load(save.savefile);
+	if(!ARX_CHANGELEVEL_Load(save.savefile)) {
+		// A damaged save leaves no world behind: back to the main menu instead of an empty one
+		LogError << "Could not load " << save.savefile;
+		ARX_MENU_Launch(false);
+		return;
+	}
 	
 	g_canResumeGame = true;
 }
