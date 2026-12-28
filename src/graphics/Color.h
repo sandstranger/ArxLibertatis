@@ -69,7 +69,10 @@ struct ColorTraits {
 	}
 	template <typename O>
 	[[nodiscard]] static constexpr T clamp(O value) noexcept {
-		return T(glm::clamp(value, O(0), O(max())));
+		if(!(value > O(0))) {
+			return T(0); // also for a color that is not a number
+		}
+		return T(glm::min(value, O(max())));
 	}
 	template <typename O>
 	[[nodiscard]] static constexpr T convert(O value) noexcept {
