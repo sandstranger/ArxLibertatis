@@ -53,8 +53,8 @@ linked objects: `DrawEERIEInter_Render()`):
     c = c * factor + term                                    // ColorMod: special color, infravision, highlight
     color = (clip(int(c.r)), clip(int(c.g)), clip(int(c.b)), 255)
 
-* The lights come from `UpdateLlights()`: the nearest culled static and dynamic lights, at most
-  `MAX_LLIGHTS` (6, 10 or 15 by the level of detail setting).
+* The lights come from `UpdateLlights()`: the culled static and dynamic lights that are the brightest
+  at the model, at most `MAX_LLIGHTS` (6, 10 or 15 by the level of detail setting).
 * `materialDiffuse` is 0.5 for `IO_ANGULAR` objects (face normals), 1 otherwise.
 * Only opaque faces show the result: transparent faces and invisible entities use a gray
   transparency color, glowing faces are white, items with an active halo take the halo color
@@ -90,7 +90,8 @@ reproduces the integer truncation of the CPU code.
   `fallend` sphere touches the room bounds, captured in `ARX_SCENE_Update()` like the CPU path.
   Glowing polygons are white in the vertex buffer, so adding light keeps them white.
 * Models: `vertexColorWeight = 0`, `ambient`, `factor` and `term` from `ColorMod`,
-  `diffuse = materialDiffuse`, the lights from `UpdateLlights()` (same selection and limit).
+  `diffuse = materialDiffuse`, the lights from `UpdateLlights()` (same selection, always up to 15:
+  the limit of the lower levels of detail saves CPU time, here it only left models black).
 
 Light data lives in two `std140` uniform blocks: `ArxLights` (one entry per distinct light of
 the scene render) and `ArxLightSets` (one entry per room or model, with up to 32 light indices).

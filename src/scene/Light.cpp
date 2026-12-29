@@ -369,19 +369,40 @@ void ClearDynLights() {
 	
 }
 
+static const size_t maxLLightsHighDetail = 15;
 static size_t MAX_LLIGHTS = llightsSize;
 
-// Inserts Light in the List of Nearest Lights
+/*!
+ * How bright a light is at a position: the attenuation of ApplyLight() without the angle
+ */
+static float lightBrightness(const EERIE_LIGHT & light, float dist) {
+	float attenuation = 1.f;
+	if(dist > light.fallstart) {
+		attenuation = (light.fallend - dist) * light.falldiffmul;
+	}
+	return attenuation * glm::abs(light.intensity) * std::max(std::max(light.rgb.r, light.rgb.g), light.rgb.b);
+}
+
+/*!
+ * Inserts a light in the list of the lights that matter most at a position: first those that
+ * reach it, the brightest there first, then the others by how far they are from reaching it.
+ *
+ * Lights that reach the position used to be all equal, and the last ones of the level's list were
+ * kept: with few lights per model (low details) a lamp next to a model could lose its place
+ * to one that is hardly seen there, and the model was drawn black.
+ */
 static void Insertllight(std::array<EERIE_LIGHT *, llightsSize> & llights,
                          std::array<float, llightsSize> & values,
                          EERIE_LIGHT * el,
                          const Vec3f & pos,
-                         bool forPlayerColor
+                         bool forPlayerColor,
+                         size_t limit
 ) {
 	if(!el)
 		return;
 	
 	float dist = glm::distance(el->pos, pos);
+	const float realDist = dist;
 	
 	if(forPlayerColor) {
 		if(el->fallstart <= 10.f || el->fallend <= 100.f) {
@@ -395,18 +416,19 @@ static void Insertllight(std::array<EERIE_LIGHT *, llightsSize> & llights,
 		return;
 	}
 	
-	float val = dist - el->fallend;
-	if(val < 0) {
-		val = 0;
+	// Lower is better: negative for the lights that reach the position
+	float val = std::max(dist - el->fallend, 0.f);
+	if(realDist < el->fallend) {
+		val = -lightBrightness(*el, realDist);
 	}
 	
-	for(size_t i = 0; i < MAX_LLIGHTS; i++) {
+	for(size_t i = 0; i < limit; i++) {
 		if(!llights[i]) {
 			llights[i] = el;
 			values[i] = val;
 			return;
-		} else if(val <= values[i]) { // Inserts light at the right place
-			for(size_t j = MAX_LLIGHTS - 1; j > i; j--) {
+		} else if(val < values[i]) { // Inserts light at the right place
+			for(size_t j = limit - 1; j > i; j--) {
 				if(llights[j - 1]) {
 					llights[j] = llights[j - 1];
 					values[j] = values[j - 1];
@@ -424,9 +446,12 @@ void setMaxLLights(size_t count) {
 	MAX_LLIGHTS = glm::clamp(count, size_t(6), llightsSize);
 }
 
-void UpdateLlights(ShaderLight lights[], size_t & lightsCount, const Vec3f pos, bool forPlayerColor) {
+void UpdateLlights(ShaderLight lights[], size_t & lightsCount, const Vec3f pos, bool forPlayerColor,
+                   bool litByGPU) {
 	
 	ARX_PROFILE_FUNC();
+	
+	const size_t limit = litByGPU ? std::max(MAX_LLIGHTS, maxLLightsHighDetail) : MAX_LLIGHTS;
 	
 	std::array<EERIE_LIGHT *, llightsSize> llights;
 	llights.fill(nullptr);
@@ -434,15 +459,15 @@ void UpdateLlights(ShaderLight lights[], size_t & lightsCount, const Vec3f pos, 
 	values.fill(999999999.f);
 	
 	for(size_t i = 0; i < g_culledStaticLightsCount; i++) {
-		Insertllight(llights, values, g_culledStaticLights[i], pos, forPlayerColor);
+		Insertllight(llights, values, g_culledStaticLights[i], pos, forPlayerColor, limit);
 	}
 
 	for(size_t i = 0; i < g_culledDynamicLightsCount; i++) {
-		Insertllight(llights, values, g_culledDynamicLights[i], pos, forPlayerColor);
+		Insertllight(llights, values, g_culledDynamicLights[i], pos, forPlayerColor, limit);
 	}
 	
 	lightsCount = 0;
-	for(size_t i = 0; i < MAX_LLIGHTS; i++) {
+	for(size_t i = 0; i < limit; i++) {
 		if(llights[i]) {
 			EERIE_LIGHT * el = llights[i];
 			ShaderLight & sl = lights[i];

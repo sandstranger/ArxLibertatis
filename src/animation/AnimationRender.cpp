@@ -728,18 +728,20 @@ void DrawEERIEInter_Render(EERIE_3DOBJ * eobj, const TransformInfo & t, Entity *
 	
 	bool useFaceNormal = io && (io->ioflags & IO_ANGULAR);
 	
-	ShaderLight lights[llightsSize];
-	size_t lightsCount;
-	UpdateLlights(lights, lightsCount, tv, false);
-	
 	/*
 	 * Opaque faces can be lit by the GPU. Infravision derives its colors from the lit ones
 	 * and halos replace them (AddFixedObjectHalo()), those stay on the CPU. Faces of invisible
 	 * models are transparent and do not use the light.
 	 */
+	const bool litByGPU = g_gpuModelLighting && invisibility <= 0.f
+	                      && !(io && player.m_improve) && !(io && (io->halo.flags & HALO_ACTIVE));
+	
+	ShaderLight lights[llightsSize];
+	size_t lightsCount;
+	UpdateLlights(lights, lightsCount, tv, false, litByGPU);
+	
 	u32 lightSet = InvalidGPULightSet;
-	if(g_gpuModelLighting && invisibility <= 0.f
-	   && !(io && player.m_improve) && !(io && (io->halo.flags & HALO_ACTIVE))) {
+	if(litByGPU) {
 		lightSet = AddGPULightSet(lights, lightsCount, colorMod, useFaceNormal ? 0.5f : 1.f);
 	}
 	
@@ -1188,13 +1190,15 @@ static void Cedric_AnimateDrawEntityRender(EERIE_3DOBJ * eobj, const Vec3f & pos
 		tv.y -= 90.f;
 	}
 	
+	// All faces of invisible models are transparent, their color does not depend on the light
+	const bool litByGPU = g_gpuModelLighting && invisibility <= 0.f;
+	
 	ShaderLight lights[llightsSize];
 	size_t lightsCount;
-	UpdateLlights(lights, lightsCount, tv, false);
+	UpdateLlights(lights, lightsCount, tv, false, litByGPU);
 	
-	// All faces of invisible models are transparent, their color does not depend on the light
 	u32 lightSet = InvalidGPULightSet;
-	if(g_gpuModelLighting && invisibility <= 0.f) {
+	if(litByGPU) {
 		lightSet = AddGPULightSet(lights, lightsCount, colorMod, 1.f);
 	}
 	

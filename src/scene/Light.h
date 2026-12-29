@@ -192,7 +192,14 @@ struct ShaderLight {
 static const size_t llightsSize = 16;
 
 void setMaxLLights(size_t count);
-void UpdateLlights(ShaderLight lights[], size_t & lightsCount, Vec3f pos, bool forPlayerColor);
+/*!
+ * Get the lights that matter most at a position
+ *
+ * \param litByGPU the vertex shader adds the lights: use as many as with the highest level of detail,
+ *                 the limit of the lower ones (\ref setMaxLLights()) is there to save CPU time
+ */
+void UpdateLlights(ShaderLight lights[], size_t & lightsCount, Vec3f pos, bool forPlayerColor,
+                   bool litByGPU = false);
 
 void ComputeTileLights(Vec2s index);
 void ClearTileLights();
