@@ -2134,6 +2134,12 @@ static std::vector<Entity *> toDestroy;
 
 bool ARX_INTERACTIVE_DestroyIOdelayed(Entity * entity) {
 	
+	if(entity == entities.player()) {
+		// A script's "destroy ^sender" can name the player: the game goes on using that entity every frame
+		LogWarning << "Not destroying the player";
+		return false;
+	}
+	
 	if((entity->ioflags & IO_ITEM) && entity->_itemdata->count > 1) {
 		entity->_itemdata->count--;
 		return false;

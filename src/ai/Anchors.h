@@ -47,6 +47,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #ifndef ARX_AI_ANCHORS_H
 #define ARX_AI_ANCHORS_H
 
+#include <atomic>
 #include <vector>
 
 #include "math/Vector.h"
@@ -54,13 +55,35 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 class Entity;
 
+/*!
+ * A flag that scripts set while the pathfinder's thread reads it: a search sees either value
+ */
+class AnchorFlag {
+	
+	std::atomic<bool> m_value;
+	
+public:
+	
+	/* implicit */ AnchorFlag(bool value) : m_value(value) { }
+	AnchorFlag(const AnchorFlag & other) : m_value(bool(other)) { }
+	
+	AnchorFlag & operator=(const AnchorFlag & other) { return *this = bool(other); }
+	AnchorFlag & operator=(bool value) {
+		m_value.store(value, std::memory_order_relaxed);
+		return *this;
+	}
+	
+	/* implicit */ operator bool() const { return m_value.load(std::memory_order_relaxed); }
+	
+};
+
 struct ANCHOR_DATA {
 	
 	std::vector<long> linked;
 	Vec3f pos;
 	float radius;
 	float height;
-	bool blocked;
+	AnchorFlag blocked;
 	
 	ANCHOR_DATA()
 		: pos(0.f)

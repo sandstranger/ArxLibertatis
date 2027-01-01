@@ -146,6 +146,8 @@ EntityDragResult findSpotForDraggedEntity(Vec3f origin, Vec3f dir, Entity * enti
 	EntityDragResult result;
 	result.foundSpot = false;
 	result.foundCollision = false;
+	result.pos = origin; // (checked below even when no spot is found)
+	result.offsetY = 0.f;
 	
 	EERIE_3D_BBOX bbox;
 	for(const EERIE_VERTEX & vertex : entity->obj->vertexlist) {

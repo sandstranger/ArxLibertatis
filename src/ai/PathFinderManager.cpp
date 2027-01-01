@@ -50,6 +50,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include <cstdlib>
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <list>
 #include <mutex>
 #include <utility>
@@ -90,6 +91,9 @@ struct PathFinderJob {
 	Vec3f target = Vec3f(0.f);
 	float radius = 0.f;
 	float height = 0.f;
+	std::vector<EERIE_LIGHT> lights; // the lit ones, only for a path that avoids light
+	
+	bool stealth() const { return behavior.hasAll(BEHAVIOUR_SNEAK | BEHAVIOUR_HIDE); }
 	
 };
 
@@ -108,6 +112,7 @@ class PathFinderThread final : public StoppableThread {
 	std::list<PathFinderJob> m_queue;
 	std::vector<PathFinderResult> m_results;
 	std::atomic<bool> m_busy;
+	std::vector<EERIE_LIGHT> m_lights; // of the job searched, only used by the thread
 	
 	void run() override;
 	void search(const PathFinderJob & job, PathFinder & pathfinder);
@@ -161,6 +166,11 @@ void PathFinderThread::queueRequest(const PATHFINDER_REQUEST & request) {
 	job.target = request.entity->target;
 	job.radius = request.entity->physics.cyl.radius;
 	job.height = request.entity->physics.cyl.height;
+	if(job.stealth()) {
+		// The game lights, puts out and flickers them while the thread searches
+		std::copy_if(g_staticLights.begin(), g_staticLights.end(), std::back_inserter(job.lights),
+		             [](const EERIE_LIGHT & light) { return light.m_ignitionStatus; });
+	}
 	
 	std::scoped_lock lock(m_mutex);
 	
@@ -218,7 +228,7 @@ void PathFinderThread::search(const PathFinderJob & job, PathFinder & pathfinder
 	}
 	pathfinder.setHeuristic(heuristic);
 	
-	bool stealth = behavior.hasAll(BEHAVIOUR_SNEAK | BEHAVIOUR_HIDE);
+	bool stealth = job.stealth();
 	
 	PathFinder::Result result;
 	if(behavior & (BEHAVIOUR_MOVE_TO | BEHAVIOUR_GO_HOME)) {
@@ -253,7 +263,7 @@ void PathFinderThread::search(const PathFinderJob & job, PathFinder & pathfinder
 
 void PathFinderThread::run() {
 	
-	PathFinder pathfinder(g_anchors.size(), g_anchors.data(), &g_staticLights);
+	PathFinder pathfinder(g_anchors.size(), g_anchors.data(), &m_lights);
 	
 	for(; !isStopRequested(); sleep(10ms)) {
 		
@@ -269,6 +279,7 @@ void PathFinderThread::run() {
 			job = std::move(m_queue.front());
 			m_queue.pop_front();
 		}
+		m_lights = std::move(job.lights);
 		
 		m_busy = true;
 		search(job, pathfinder);

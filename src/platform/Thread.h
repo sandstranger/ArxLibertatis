@@ -23,6 +23,7 @@
 #include "Configure.h"
 #include "platform/Platform.h"
 
+#include <atomic>
 #include <string>
 #include <string_view>
 
@@ -121,7 +122,7 @@ protected:
 
 class StoppableThread : public Thread {
 	
-	volatile bool m_stopRequested;
+	std::atomic<bool> m_stopRequested;
 	
 public:
 	
